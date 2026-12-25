@@ -200,7 +200,7 @@ struct TextReplacementSettingsPage: View {
                 HStack(spacing: 8) {
                     TextField(localized("Find"), text: draft.find)
                         .textFieldStyle(.roundedBorder)
-                        .allowsHitTesting(!isBuiltIn)
+                        .disabled(isBuiltIn)
                     Image(systemName: "arrow.right")
                         .foregroundStyle(.secondary)
                         .font(.footnote)

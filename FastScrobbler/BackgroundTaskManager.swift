@@ -40,6 +40,7 @@ final class BackgroundTaskManager {
     private var liveScrobbleGraceStartedAt: Date?
     private var liveScrobbleGraceRenewedAt: Date?
     private var liveScrobbleGraceOnExpired: (@MainActor () async -> Void)?
+    private var liveScrobbleGraceGeneration: UInt64 = 0
 #endif
 
     private init() {}
@@ -189,6 +190,7 @@ final class BackgroundTaskManager {
 
     @MainActor
     func endLiveScrobbleGracePeriod() {
+        liveScrobbleGraceGeneration &+= 1
         liveScrobbleGraceWatchdogTask?.cancel()
         liveScrobbleGraceWatchdogTask = nil
         liveScrobbleGraceOnExpired = nil
@@ -222,12 +224,7 @@ final class BackgroundTaskManager {
             return false
         }
 
-        liveScrobbleGraceRenewalCount += 1
-
         let oldTaskID = liveScrobbleGraceTaskID
-        UIApplication.shared.endBackgroundTask(oldTaskID)
-        liveScrobbleGraceTaskID = .invalid
-
         let taskIDBox = BackgroundTaskIdentifierBox()
         let taskID = UIApplication.shared.beginBackgroundTask(withName: "FastScrobbler.LiveScrobbleGrace.Renewed") { [weak self] in
             self?.expireLiveScrobbleGracePeriodFromSystemExpiration(taskID: taskIDBox.value)
@@ -235,12 +232,15 @@ final class BackgroundTaskManager {
         taskIDBox.value = taskID
 
         guard taskID != .invalid else {
-            logger.warning("failed to renew live scrobble grace period")
+            liveScrobbleGraceRenewedAt = now
+            logger.warning("failed to renew live scrobble grace period; keeping active background task")
             return false
         }
 
+        liveScrobbleGraceRenewalCount += 1
         liveScrobbleGraceTaskID = taskID
         liveScrobbleGraceRenewedAt = now
+        UIApplication.shared.endBackgroundTask(oldTaskID)
 
         liveScrobbleGraceWatchdogTask?.cancel()
         liveScrobbleGraceWatchdogTask = makeLiveScrobbleGraceWatchdogTask()
@@ -308,6 +308,7 @@ final class BackgroundTaskManager {
         guard liveScrobbleGraceTaskID != .invalid || liveScrobbleGraceOnExpired != nil else { return }
         guard !liveScrobbleGraceDidExpire else { return }
 
+        let generation = liveScrobbleGraceGeneration
         liveScrobbleGraceDidExpire = true
         liveScrobbleGraceWatchdogTask?.cancel()
         liveScrobbleGraceWatchdogTask = nil
@@ -317,17 +318,26 @@ final class BackgroundTaskManager {
 
         logLiveScrobbleGraceExpirationSummary(reason: reason, remainingBackgroundTime: remainingBackgroundTime)
 
+        liveScrobbleGraceRenewalCount = 0
+        liveScrobbleGraceProjectionAttempted = false
+        liveScrobbleGraceStartedAt = nil
+        liveScrobbleGraceRenewedAt = nil
+
         if liveScrobbleGraceTaskID != .invalid {
             UIApplication.shared.endBackgroundTask(liveScrobbleGraceTaskID)
             liveScrobbleGraceTaskID = .invalid
         }
 
-        await onExpired?()
-        liveScrobbleGraceDidExpire = false
-        liveScrobbleGraceRenewalCount = 0
-        liveScrobbleGraceProjectionAttempted = false
-        liveScrobbleGraceStartedAt = nil
-        liveScrobbleGraceRenewedAt = nil
+        // Run onExpired in an unstructured Task so cancelling the watchdog or background loop
+        // does not cancel cooperative async work inside onExpired (e.g. URLSession.data).
+        let expirationTask = Task { @MainActor in
+            await onExpired?()
+        }
+        await expirationTask.value
+
+        if liveScrobbleGraceGeneration == generation {
+            liveScrobbleGraceDidExpire = false
+        }
     }
 
     private func expireLiveScrobbleGracePeriodFromSystemExpiration(taskID: UIBackgroundTaskIdentifier) {
@@ -342,6 +352,7 @@ final class BackgroundTaskManager {
             return
         }
 
+        let generation = liveScrobbleGraceGeneration
         liveScrobbleGraceDidExpire = true
         liveScrobbleGraceWatchdogTask?.cancel()
         liveScrobbleGraceWatchdogTask = nil
@@ -354,16 +365,18 @@ final class BackgroundTaskManager {
             reason: "system expiration",
             remainingBackgroundTime: remaining.isFinite ? remaining : nil
         )
+        liveScrobbleGraceRenewalCount = 0
+        liveScrobbleGraceProjectionAttempted = false
+        liveScrobbleGraceStartedAt = nil
+        liveScrobbleGraceRenewedAt = nil
+
         UIApplication.shared.endBackgroundTask(taskID)
         liveScrobbleGraceTaskID = .invalid
 
         Task { @MainActor [weak self] in
             await onExpired?()
-            self?.liveScrobbleGraceDidExpire = false
-            self?.liveScrobbleGraceRenewalCount = 0
-            self?.liveScrobbleGraceProjectionAttempted = false
-            self?.liveScrobbleGraceStartedAt = nil
-            self?.liveScrobbleGraceRenewedAt = nil
+            guard let self, self.liveScrobbleGraceGeneration == generation else { return }
+            self.liveScrobbleGraceDidExpire = false
         }
     }
 

@@ -57,7 +57,6 @@ enum AppSettings {
     }
 
     static func migrateLegacyAppGroupSettingsIfNeeded() {
-        migrateLegacyAppGroupValueIfNeeded(forKey: Keys.scrobbleListeningHistoryEnabled)
         migrateLegacyAppGroupValueIfNeeded(forKey: Keys.scrobbleAppleMusicAPIEnabled)
         migrateLegacyAppGroupValueIfNeeded(forKey: Keys.scrobbleOnlyNonLibraryAppleMusicAPITracks)
         migrateLegacyAppGroupValueIfNeeded(forKey: Keys.extendedListeningHistoryScanEnabled)
@@ -124,10 +123,6 @@ enum AppSettings {
         requestPendingListeningHistoryLaunch(.openReviewOnly)
     }
 
-    static func consumePendingListeningHistoryReviewOpenRequest() -> Bool {
-        consumePendingListeningHistoryLaunchRequest() == .openReviewOnly
-    }
-
     static func scrobbleAppleMusicAPIEnabled() -> Bool {
         migrateLegacyAppGroupValueIfNeeded(forKey: Keys.scrobbleAppleMusicAPIEnabled)
         if AppGroup.userDefaults.object(forKey: Keys.scrobbleAppleMusicAPIEnabled) == nil { return false }
@@ -147,7 +142,6 @@ enum AppSettings {
     }
 
     static func removeLegacyListeningHistoryScrobblingToggleIfNeeded() {
-        migrateLegacyAppGroupValueIfNeeded(forKey: Keys.scrobbleListeningHistoryEnabled)
         AppGroup.userDefaults.removeObject(forKey: Keys.scrobbleListeningHistoryEnabled)
         UserDefaults.standard.removeObject(forKey: Keys.scrobbleListeningHistoryEnabled)
     }
@@ -180,7 +174,7 @@ enum AppSettings {
         UserDefaults.standard.set(isEnabled, forKey: Keys.iCloudSyncEnabled)
     }
 
-    private static func migrateLegacyAppGroupValueIfNeeded(forKey key: String) {
+    static func migrateLegacyAppGroupValueIfNeeded(forKey key: String) {
         guard AppGroup.userDefaults.object(forKey: key) == nil else { return }
         guard let legacyValue = UserDefaults.standard.object(forKey: key) else { return }
         AppGroup.userDefaults.set(legacyValue, forKey: key)
@@ -356,41 +350,34 @@ enum ProSettings {
     }
 
     static func removeBracketsFromSongTitleKeywords() -> [String] {
-        migrateLegacyAppGroupValueIfNeeded(forKey: Keys.removeBracketsFromSongTitleKeywords)
-        guard let data = AppGroup.userDefaults.data(forKey: Keys.removeBracketsFromSongTitleKeywords) else {
-            return defaultRemoveBracketsKeywords
-        }
-
-        guard let decoded = try? JSONDecoder().decode([String].self, from: data) else {
-            return defaultRemoveBracketsKeywords
-        }
-
-        return sanitizedRemoveBracketsKeywords(decoded)
+        bracketKeywords(forKey: Keys.removeBracketsFromSongTitleKeywords, default: defaultRemoveBracketsKeywords)
     }
 
     static func setRemoveBracketsFromSongTitleKeywords(_ keywords: [String]) {
-        let sanitized = sanitizedRemoveBracketsKeywords(keywords)
-        guard let data = try? JSONEncoder().encode(sanitized) else { return }
-        AppGroup.userDefaults.set(data, forKey: Keys.removeBracketsFromSongTitleKeywords)
+        setBracketKeywords(keywords, forKey: Keys.removeBracketsFromSongTitleKeywords)
     }
 
     static func removeBracketsFromAlbumTitleKeywords() -> [String] {
-        migrateLegacyAppGroupValueIfNeeded(forKey: Keys.removeBracketsFromAlbumTitleKeywords)
-        guard let data = AppGroup.userDefaults.data(forKey: Keys.removeBracketsFromAlbumTitleKeywords) else {
-            return defaultRemoveBracketsFromAlbumTitleKeywords
-        }
-
-        guard let decoded = try? JSONDecoder().decode([String].self, from: data) else {
-            return defaultRemoveBracketsFromAlbumTitleKeywords
-        }
-
-        return sanitizedRemoveBracketsKeywords(decoded)
+        bracketKeywords(forKey: Keys.removeBracketsFromAlbumTitleKeywords, default: defaultRemoveBracketsFromAlbumTitleKeywords)
     }
 
     static func setRemoveBracketsFromAlbumTitleKeywords(_ keywords: [String]) {
+        setBracketKeywords(keywords, forKey: Keys.removeBracketsFromAlbumTitleKeywords)
+    }
+
+    private static func bracketKeywords(forKey key: String, default fallback: [String]) -> [String] {
+        AppSettings.migrateLegacyAppGroupValueIfNeeded(forKey: key)
+        guard let data = AppGroup.userDefaults.data(forKey: key),
+              let decoded = try? JSONDecoder().decode([String].self, from: data) else {
+            return fallback
+        }
+        return sanitizedRemoveBracketsKeywords(decoded)
+    }
+
+    private static func setBracketKeywords(_ keywords: [String], forKey key: String) {
         let sanitized = sanitizedRemoveBracketsKeywords(keywords)
         guard let data = try? JSONEncoder().encode(sanitized) else { return }
-        AppGroup.userDefaults.set(data, forKey: Keys.removeBracketsFromAlbumTitleKeywords)
+        AppGroup.userDefaults.set(data, forKey: key)
     }
 
     // Stable IDs for built-in rules so they can be matched across saves without relying on position.
@@ -441,9 +428,7 @@ enum ProSettings {
     ]
 
     private static func migrateLegacyAppGroupValueIfNeeded(forKey key: String) {
-        guard AppGroup.userDefaults.object(forKey: key) == nil else { return }
-        guard let legacyValue = UserDefaults.standard.object(forKey: key) else { return }
-        AppGroup.userDefaults.set(legacyValue, forKey: key)
+        AppSettings.migrateLegacyAppGroupValueIfNeeded(forKey: key)
     }
 
     static func sanitizedRemoveBracketsKeywords(_ keywords: [String]) -> [String] {

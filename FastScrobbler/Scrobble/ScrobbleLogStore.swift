@@ -11,6 +11,23 @@ enum RecoveryDuplicateMatchLevel: Int, Comparable, Sendable {
     }
 }
 
+private enum StoreReadResult<Value> {
+    case loaded(Value)
+    case missing
+    case failed(Error)
+}
+
+private func isFileNotFoundError(_ error: Error) -> Bool {
+    if let cocoaError = error as? CocoaError, cocoaError.code == .fileReadNoSuchFile {
+        return true
+    }
+    let nsError = error as NSError
+    if nsError.domain == NSCocoaErrorDomain && nsError.code == NSFileReadNoSuchFileError {
+        return true
+    }
+    return nsError.domain == NSPOSIXErrorDomain && nsError.code == Int(POSIXErrorCode.ENOENT.rawValue)
+}
+
 @MainActor
 final class ListeningHistoryReviewStore: ObservableObject {
     struct Entry: Identifiable, Codable, Hashable, Sendable {
@@ -28,6 +45,7 @@ final class ListeningHistoryReviewStore: ObservableObject {
     @Published private(set) var entries: [Entry] = []
 
     private let logger = Logger(subsystem: "FastScrobbler", category: "ListeningHistoryReviewStore")
+    private var hasUnreadableStorage = false
 
     private init() {
         load()
@@ -45,7 +63,17 @@ final class ListeningHistoryReviewStore: ObservableObject {
     func upsert(_ incomingEntries: [Entry]) -> Int {
         guard !incomingEntries.isEmpty else { return 0 }
 
-        var entriesByIdentity = Dictionary(uniqueKeysWithValues: entries.map { (mergeIdentity(for: $0), $0) })
+        var entriesByIdentity: [String: Entry] = [:]
+        for existing in entries {
+            let identity = mergeIdentity(for: existing)
+            if let current = entriesByIdentity[identity] {
+                if existing.queuedAt > current.queuedAt {
+                    entriesByIdentity[identity] = existing
+                }
+            } else {
+                entriesByIdentity[identity] = existing
+            }
+        }
         var insertedCount = 0
 
         for entry in incomingEntries {
@@ -76,6 +104,7 @@ final class ListeningHistoryReviewStore: ObservableObject {
     }
 
     func clear() {
+        hasUnreadableStorage = false
         guard !entries.isEmpty else { return }
         entries = []
         save()
@@ -128,51 +157,138 @@ final class ListeningHistoryReviewStore: ObservableObject {
         "\(entry.origin.rawValue)|\(entry.track.dedupeKey)|\(entry.startTimestamp)"
     }
 
+    private func readEntries(from url: URL) -> StoreReadResult<[Entry]> {
+        do {
+            let data = try Data(contentsOf: url)
+            return .loaded(try JSONDecoder().decode([Entry].self, from: data))
+        } catch {
+            if isFileNotFoundError(error) {
+                return .missing
+            }
+            logger.warning("failed to load review queue from \(url.lastPathComponent, privacy: .public): \(error.localizedDescription, privacy: .public)")
+            return .failed(error)
+        }
+    }
+
+    private func mergeEntries(_ primary: [Entry], _ secondary: [Entry]) -> [Entry] {
+        var map: [String: Entry] = [:]
+        for entry in primary + secondary {
+            let identity = mergeIdentity(for: entry)
+            if let existing = map[identity] {
+                if entry.queuedAt > existing.queuedAt {
+                    map[identity] = entry
+                }
+            } else {
+                map[identity] = entry
+            }
+        }
+        return normalizedEntries(Array(map.values))
+    }
+
     private func load() {
         let legacyURL = legacyFileURL()
         let sharedURL = sharedFileURL()
 
-        func readEntries(from url: URL) -> [Entry] {
-            do {
-                let data = try Data(contentsOf: url)
-                return try JSONDecoder().decode([Entry].self, from: data)
-            } catch {
-                return []
-            }
-        }
-
         if let sharedURL {
-            let sharedEntries = readEntries(from: sharedURL)
-            let legacyEntries = readEntries(from: legacyURL)
-            var map = Dictionary(uniqueKeysWithValues: sharedEntries.map { (mergeIdentity(for: $0), $0) })
+            let sharedResult = readEntries(from: sharedURL)
+            let legacyResult = readEntries(from: legacyURL)
 
-            for entry in legacyEntries {
-                let identity = mergeIdentity(for: entry)
-                if let existing = map[identity] {
-                    if entry.queuedAt > existing.queuedAt {
-                        map[identity] = entry
-                    }
-                } else {
-                    map[identity] = entry
+            let sharedLoaded: [Entry]
+            let sharedFailed: Bool
+            switch sharedResult {
+            case .loaded(let loaded):
+                sharedLoaded = loaded
+                sharedFailed = false
+            case .missing:
+                sharedLoaded = []
+                sharedFailed = false
+            case .failed:
+                sharedLoaded = []
+                sharedFailed = true
+            }
+
+            let legacyLoaded: [Entry]
+            let legacyExistsAndLoaded: Bool
+            let legacyFailed: Bool
+            switch legacyResult {
+            case .loaded(let loaded):
+                legacyLoaded = loaded
+                legacyExistsAndLoaded = true
+                legacyFailed = false
+            case .missing:
+                legacyLoaded = []
+                legacyExistsAndLoaded = false
+                legacyFailed = false
+            case .failed:
+                legacyLoaded = []
+                legacyExistsAndLoaded = false
+                legacyFailed = true
+            }
+
+            if sharedFailed || legacyFailed {
+                hasUnreadableStorage = true
+                let partial = mergeEntries(sharedLoaded, legacyLoaded)
+                if !partial.isEmpty {
+                    entries = partial
+                }
+                return
+            }
+
+            hasUnreadableStorage = false
+            entries = mergeEntries(sharedLoaded, legacyLoaded)
+
+            if legacyExistsAndLoaded {
+                do {
+                    try persist(entries, preferredURL: sharedURL, fallbackURL: legacyURL)
+                } catch {
+                    logger.warning("failed to persist merged review queue: \(error.localizedDescription, privacy: .public)")
                 }
             }
-
-            entries = normalizedEntries(Array(map.values))
-
-            do {
-                try persist(entries, preferredURL: sharedURL, fallbackURL: legacyURL)
-            } catch {
-                logger.warning("failed to persist merged review queue: \(error.localizedDescription, privacy: .public)")
-            }
         } else {
-            entries = normalizedEntries(readEntries(from: legacyURL))
+            switch readEntries(from: legacyURL) {
+            case .loaded(let loaded):
+                hasUnreadableStorage = false
+                entries = mergeEntries(loaded, [])
+            case .missing:
+                hasUnreadableStorage = false
+                entries = []
+            case .failed:
+                hasUnreadableStorage = true
+            }
         }
     }
 
     private func save() {
         entries = normalizedEntries(entries)
+        let sharedURL = sharedFileURL()
+        let legacyURL = legacyFileURL()
+        if hasUnreadableStorage {
+            var recovered: [Entry] = []
+            var urlsToCheck: [URL] = []
+            if let sharedURL {
+                urlsToCheck.append(sharedURL)
+            }
+            if sharedURL?.path != legacyURL.path {
+                urlsToCheck.append(legacyURL)
+            }
+            for url in urlsToCheck {
+                switch readEntries(from: url) {
+                case .loaded(let diskEntries):
+                    recovered.append(contentsOf: diskEntries)
+                case .missing:
+                    break
+                case .failed:
+                    logger.warning("skipping review queue write because existing file could not be read or decoded: \(url.lastPathComponent, privacy: .public)")
+                    return
+                }
+            }
+            hasUnreadableStorage = false
+            if !recovered.isEmpty {
+                entries = mergeEntries(recovered, entries)
+            }
+        }
         do {
-            try persist(entries, preferredURL: sharedFileURL(), fallbackURL: legacyFileURL())
+            try persist(entries, preferredURL: sharedURL, fallbackURL: legacyURL)
         } catch {
             logger.warning("failed to persist review queue: \(error.localizedDescription, privacy: .public)")
         }
@@ -458,6 +574,7 @@ final class ScrobbleLogStore: ObservableObject {
     @Published private(set) var entries: [Entry] = []
 
     private let logger = Logger(subsystem: "FastScrobbler", category: "ScrobbleLogStore")
+    private var hasUnreadableStorage = false
 
     private init() {
         load()
@@ -505,6 +622,7 @@ final class ScrobbleLogStore: ObservableObject {
     }
 
     func clear() {
+        hasUnreadableStorage = false
         entries = []
         save()
     }
@@ -519,6 +637,7 @@ final class ScrobbleLogStore: ObservableObject {
     }
 
     func replaceEntriesForSync(_ syncedEntries: [Entry]) {
+        hasUnreadableStorage = false
         entries = normalizedEntries(Self.mergedSyncedEntries(local: [], remote: syncedEntries), now: Date())
         save()
     }
@@ -657,55 +776,133 @@ final class ScrobbleLogStore: ObservableObject {
         return Array(mergedByIdentity.values)
     }
 
+    private func readEntries(from url: URL) -> StoreReadResult<[Entry]> {
+        do {
+            let data = try Data(contentsOf: url)
+            return .loaded(try decodeEntries(from: data))
+        } catch {
+            if isFileNotFoundError(error) {
+                return .missing
+            }
+            logger.warning("failed to load scrobble log from \(url.lastPathComponent, privacy: .public): \(error.localizedDescription, privacy: .public)")
+            return .failed(error)
+        }
+    }
+
     private func load() {
         let legacyURL = legacyFileURL()
         let sharedURL = sharedFileURL()
 
-        func readEntries(from url: URL) -> [Entry] {
-            do {
-                let data = try Data(contentsOf: url)
-                return try decodeEntries(from: data)
-            } catch {
-                return []
-            }
-        }
-
         if let sharedURL {
-            let sharedEntries = readEntries(from: sharedURL)
-            let legacyEntries = readEntries(from: legacyURL)
+            let sharedResult = readEntries(from: sharedURL)
+            let legacyResult = readEntries(from: legacyURL)
 
-            var map: [String: Entry] = [:]
-            for e in sharedEntries {
-                map[mergeIdentity(for: e)] = e
+            let sharedEntries: [Entry]
+            let sharedFailed: Bool
+            switch sharedResult {
+            case .loaded(let loaded):
+                sharedEntries = loaded
+                sharedFailed = false
+            case .missing:
+                sharedEntries = []
+                sharedFailed = false
+            case .failed:
+                sharedEntries = []
+                sharedFailed = true
             }
-            for e in legacyEntries {
-                let key = mergeIdentity(for: e)
-                if let existing = map[key] {
-                    if e.scrobbledAt > existing.scrobbledAt {
-                        map[key] = e
-                    }
-                } else {
-                    map[key] = e
+
+            let legacyEntries: [Entry]
+            let legacyExistsAndLoaded: Bool
+            let legacyFailed: Bool
+            switch legacyResult {
+            case .loaded(let loaded):
+                legacyEntries = loaded
+                legacyExistsAndLoaded = true
+                legacyFailed = false
+            case .missing:
+                legacyEntries = []
+                legacyExistsAndLoaded = false
+                legacyFailed = false
+            case .failed:
+                legacyEntries = []
+                legacyExistsAndLoaded = false
+                legacyFailed = true
+            }
+
+            if sharedFailed || legacyFailed {
+                hasUnreadableStorage = true
+                let partial = normalizedEntries(
+                    Self.mergedSyncedEntries(local: sharedEntries, remote: legacyEntries),
+                    now: Date()
+                )
+                if !partial.isEmpty {
+                    entries = partial
+                }
+                return
+            }
+
+            hasUnreadableStorage = false
+            entries = normalizedEntries(
+                Self.mergedSyncedEntries(local: sharedEntries, remote: legacyEntries),
+                now: Date()
+            )
+
+            // Persist into the shared container when migrating legacy data.
+            if legacyExistsAndLoaded {
+                do {
+                    try persist(entries, preferredURL: sharedURL, fallbackURL: legacyURL)
+                } catch {
+                    logger.warning("failed to persist merged scrobble log: \(error.localizedDescription, privacy: .public)")
                 }
             }
-
-            entries = normalizedEntries(Array(map.values), now: Date())
-
-            // Persist into the shared container so app + extensions share the same dedupe history.
-            do {
-                try persist(entries, preferredURL: sharedURL, fallbackURL: legacyURL)
-            } catch {
-                logger.warning("failed to persist merged scrobble log: \(error.localizedDescription, privacy: .public)")
-            }
         } else {
-            entries = normalizedEntries(readEntries(from: legacyURL), now: Date())
+            switch readEntries(from: legacyURL) {
+            case .loaded(let loaded):
+                hasUnreadableStorage = false
+                entries = normalizedEntries(loaded, now: Date())
+            case .missing:
+                hasUnreadableStorage = false
+                entries = []
+            case .failed:
+                hasUnreadableStorage = true
+            }
         }
     }
 
     private func save() {
         normalizeEntries(now: Date())
+        let sharedURL = sharedFileURL()
+        let legacyURL = legacyFileURL()
+        if hasUnreadableStorage {
+            var recovered: [Entry] = []
+            var urlsToCheck: [URL] = []
+            if let sharedURL {
+                urlsToCheck.append(sharedURL)
+            }
+            if sharedURL?.path != legacyURL.path {
+                urlsToCheck.append(legacyURL)
+            }
+            for url in urlsToCheck {
+                switch readEntries(from: url) {
+                case .loaded(let diskEntries):
+                    recovered.append(contentsOf: diskEntries)
+                case .missing:
+                    break
+                case .failed:
+                    logger.warning("skipping scrobble log write because existing file could not be read or decoded: \(url.lastPathComponent, privacy: .public)")
+                    return
+                }
+            }
+            hasUnreadableStorage = false
+            if !recovered.isEmpty {
+                entries = normalizedEntries(
+                    Self.mergedSyncedEntries(local: recovered, remote: entries),
+                    now: Date()
+                )
+            }
+        }
         do {
-            try persist(entries, preferredURL: sharedFileURL(), fallbackURL: legacyFileURL())
+            try persist(entries, preferredURL: sharedURL, fallbackURL: legacyURL)
             ICloudSyncLocalChangeNotifier.post(.scrobbleLog)
         } catch {
             logger.warning("failed to persist scrobble log: \(error.localizedDescription, privacy: .public)")
@@ -733,10 +930,6 @@ final class ScrobbleLogStore: ObservableObject {
             normalized.removeLast(normalized.count - Limits.maxStoredEntries)
         }
         return normalized
-    }
-
-    private func mergeIdentity(for entry: Entry) -> String {
-        "\(entry.source.rawValue)|\(entry.track.dedupeKey)|\(entry.startTimestamp)"
     }
 
     private func matchesPlaybackHistoryImport(

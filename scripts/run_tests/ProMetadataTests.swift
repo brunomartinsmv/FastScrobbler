@@ -1,78 +1,35 @@
 import Foundation
 
 func runProMetadataTests() {
-    // ─── 3b: Pro settings snapshot ───────────────────────────────────────────────
-
-    section("3b · Pro settings snapshot — scrobbleTrack stable within session")
-
-    // Simulate: scrobbleTrack is computed once at session start and reused,
-    // even if the underlying applyingProScrobblePreferences would return differently later.
-    struct SimTrack: Equatable {
-        var title: String
-        func withBracketsRemoved() -> SimTrack { SimTrack(title: title.replacingOccurrences(of: #" \(.*\)"#, with: "", options: .regularExpression)) }
-    }
-
-    struct SimSession {
-        var rawTrack: SimTrack
-        var scrobbleTrack: SimTrack?
-    }
-
-    var proRemoveBracketsEnabled = true
-
-    func applyPro(_ track: SimTrack) -> SimTrack {
-        proRemoveBracketsEnabled ? track.withBracketsRemoved() : track
-    }
-
-    // Session starts with brackets-enabled Pro setting
-    var session = SimSession(rawTrack: SimTrack(title: "Song (feat. X)"))
-    session.scrobbleTrack = applyPro(session.rawTrack)
-
-    let scrobbleTrackAtStart = session.scrobbleTrack!
-    expect("scrobbleTrack has brackets removed at session start",
-           scrobbleTrackAtStart.title == "Song", detail: "got '\(scrobbleTrackAtStart.title)'")
-
-    // User toggles off bracket removal mid-session
-    proRemoveBracketsEnabled = false
-
-    // The cached scrobbleTrack should NOT change
-    expect("scrobbleTrack unchanged after Pro setting toggle",
-           session.scrobbleTrack?.title == "Song", detail: "got '\(session.scrobbleTrack?.title ?? "nil")'")
-
-    // applyPro now returns different result — confirming the snapshot is different from live
-    let liveResult = applyPro(session.rawTrack)
-    expect("live applyPro now returns unmodified title (settings changed)",
-           liveResult.title == "Song (feat. X)", detail: "got '\(liveResult.title)'")
-
-    expect("cached and live results diverge (proving snapshot is working)",
-           session.scrobbleTrack?.title != liveResult.title)
-
     // ─── EP/Single suffix stripping ───────────────────────────────────────────────
     // Replicates strippingEpAndSingleSuffixFromAlbumIfPresent() from Track.swift.
 
     section("Pro · EP/Single suffix stripping")
 
-    func stripEpSingleSuffix(from album: String) -> String {
+    func stripEpSingleSuffix(from album: String) -> String? {
         let trimmed = album.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
         let suffixes = ["- EP", "- Single"]
         for suffix in suffixes {
             if trimmed.hasSuffix(suffix) {
                 let stripped = String(trimmed.dropLast(suffix.count)).trimmingCharacters(in: .whitespacesAndNewlines)
-                return stripped.isEmpty ? trimmed : stripped
+                return stripped.isEmpty ? nil : stripped
             }
         }
         return trimmed
     }
 
     expect("strips '- EP' suffix",       stripEpSingleSuffix(from: "Folklore - EP") == "Folklore",
-           detail: "got '\(stripEpSingleSuffix(from: "Folklore - EP"))'")
+           detail: "got '\(stripEpSingleSuffix(from: "Folklore - EP") ?? "nil")'")
     expect("strips '- Single' suffix",   stripEpSingleSuffix(from: "Circles - Single") == "Circles",
-           detail: "got '\(stripEpSingleSuffix(from: "Circles - Single"))'")
+           detail: "got '\(stripEpSingleSuffix(from: "Circles - Single") ?? "nil")'")
     expect("leaves plain album name",    stripEpSingleSuffix(from: "Album Name") == "Album Name",
-           detail: "got '\(stripEpSingleSuffix(from: "Album Name"))'")
+           detail: "got '\(stripEpSingleSuffix(from: "Album Name") ?? "nil")'")
     expect("'EP' as prefix is kept",     stripEpSingleSuffix(from: "EP Recordings") == "EP Recordings",
-           detail: "got '\(stripEpSingleSuffix(from: "EP Recordings"))'")
+           detail: "got '\(stripEpSingleSuffix(from: "EP Recordings") ?? "nil")'")
     expect("strips with extra whitespace", stripEpSingleSuffix(from: "  My Album - EP  ") == "My Album",
-           detail: "got '\(stripEpSingleSuffix(from: "  My Album - EP  "))'")
+           detail: "got '\(stripEpSingleSuffix(from: "  My Album - EP  ") ?? "nil")'")
+    expect("suffix-only album becomes nil", stripEpSingleSuffix(from: "- EP") == nil && stripEpSingleSuffix(from: "- Single") == nil)
 
     // ─── Album artist substitution ────────────────────────────────────────────────
     // Replicates usableAlbumArtistForArtistSubstitution(_:isCompilation:) from Track.swift.

@@ -106,6 +106,7 @@ struct SettingsView: View {
     @State private var isSigningInToLastFM = false
     @State private var lastFMLoginErrorText: String?
     @State private var startAtLoginEnabled = StartAtLoginManager.isEnabled
+    @State private var isSyncingStartAtLoginToggle = false
     @State private var startAtLoginErrorText: String?
     @State private var isConfirmingReset = false
     @State private var isConfirmingSignOut = false
@@ -132,7 +133,7 @@ struct SettingsView: View {
         }
         .task {
             await auth.refreshUserInfoIfNeeded()
-            startAtLoginEnabled = StartAtLoginManager.isEnabled
+            syncStartAtLoginToggleState()
         }
         .alert(item: $activeAlert) { alert in
             switch alert {
@@ -235,13 +236,18 @@ struct SettingsView: View {
 
             Toggle(localized("Start at login"), isOn: $startAtLoginEnabled)
                 .onValueChange(of: startAtLoginEnabled) { isEnabled in
+                    if isSyncingStartAtLoginToggle {
+                        isSyncingStartAtLoginToggle = false
+                        return
+                    }
+                    guard isEnabled != StartAtLoginManager.isEnabled else { return }
                     Task { @MainActor in
                         do {
                             try StartAtLoginManager.setEnabled(isEnabled)
                         } catch {
                             startAtLoginErrorText = error.localizedDescription
                         }
-                        startAtLoginEnabled = StartAtLoginManager.isEnabled
+                        syncStartAtLoginToggleState()
                     }
                 }
 
@@ -468,15 +474,23 @@ struct SettingsView: View {
         sendNowPlayingAutomaticallyEnabled = true
         buttonThemeSelectionRawValue = ButtonTheme.colorful.rawValue
 
-        appLanguage.selection = .system
-        Task { @MainActor in
+        if StartAtLoginManager.isEnabled {
             do {
                 try StartAtLoginManager.setEnabled(false)
             } catch {
                 startAtLoginErrorText = error.localizedDescription
             }
-            startAtLoginEnabled = StartAtLoginManager.isEnabled
         }
+        syncStartAtLoginToggleState()
+
+        appLanguage.selection = .system
+    }
+
+    private func syncStartAtLoginToggleState() {
+        let actual = StartAtLoginManager.isEnabled
+        guard startAtLoginEnabled != actual else { return }
+        isSyncingStartAtLoginToggle = true
+        startAtLoginEnabled = actual
     }
 
     @MainActor

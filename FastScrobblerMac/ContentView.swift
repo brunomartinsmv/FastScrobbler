@@ -645,6 +645,8 @@ struct ContentView: View {
         guard shouldShow else { return }
 
         isShowingHelp = false
+        isShowingSettings = false
+        isShowingManualScrobble = false
         if !isShowingSetup {
             isShowingSetup = true
         }

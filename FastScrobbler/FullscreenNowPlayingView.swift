@@ -3,9 +3,9 @@ import MediaPlayer
 import SwiftUI
 
 struct FullscreenNowPlayingView: View {
-    let auth: LastFMAuthManager
-    let observer: AppleMusicNowPlayingObserver
-    let engine: ScrobbleEngine
+    @ObservedObject var auth: LastFMAuthManager
+    @ObservedObject var observer: AppleMusicNowPlayingObserver
+    @ObservedObject var engine: ScrobbleEngine
     let openURL: OpenURLAction
 
     @Environment(\.dismiss) private var dismiss

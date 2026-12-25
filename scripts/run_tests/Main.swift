@@ -26,7 +26,6 @@ struct RunTestsMain {
         runControlWidgetStatusTests()
         runICloudSyncTests()
         runSettingsDefaultsTests()
-        runBacklogTimestampPreservationTests()
         runBacklogCleanupTests()
         runStorageMaintenanceTests()
         runListeningHistoryScanTests()

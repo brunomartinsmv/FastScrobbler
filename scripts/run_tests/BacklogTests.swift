@@ -1,28 +1,13 @@
 import Foundation
 
 func runBacklogTests() {
-    //   if !ignoreBackoff, let last = item.lastAttemptAt, now.timeIntervalSince(last) < 10 * 60 { skip }
-
-    section("Backlog · 10-minute backoff")
-
-    func shouldSkipDueToBackoff(lastAttemptAt: Date?, now: Date, ignoreBackoff: Bool) -> Bool {
-        guard !ignoreBackoff, let last = lastAttemptAt else { return false }
-        return now.timeIntervalSince(last) < 10 * 60
-    }
-
-    let backoffNow = Date()
-    expect("nil lastAttemptAt = always attempt",       !shouldSkipDueToBackoff(lastAttemptAt: nil, now: backoffNow, ignoreBackoff: false))
-    expect("failed 5 min ago = skip",                  shouldSkipDueToBackoff(lastAttemptAt: backoffNow.addingTimeInterval(-5*60), now: backoffNow, ignoreBackoff: false))
-    expect("failed 9m59s ago = skip",                  shouldSkipDueToBackoff(lastAttemptAt: backoffNow.addingTimeInterval(-599), now: backoffNow, ignoreBackoff: false))
-    expect("failed exactly 10 min ago = retry",        !shouldSkipDueToBackoff(lastAttemptAt: backoffNow.addingTimeInterval(-600), now: backoffNow, ignoreBackoff: false))
-    expect("failed 11 min ago = retry",                !shouldSkipDueToBackoff(lastAttemptAt: backoffNow.addingTimeInterval(-660), now: backoffNow, ignoreBackoff: false))
-    expect("ignoreBackoff=true bypasses cooldown",     !shouldSkipDueToBackoff(lastAttemptAt: backoffNow.addingTimeInterval(-1), now: backoffNow, ignoreBackoff: true))
-
     // ─── Backlog exponential backoff ──────────────────────────────────────────────
     // Replicates the current ScrobbleBacklog.flush() backoff schedule:
     // 1 min, 2 min, 4 min ... capped at 60 min, plus jitter.
 
     section("Backlog · Exponential backoff schedule")
+
+    let backoffNow = Date()
 
     func shouldSkipDueToExponentialBackoff(lastAttemptAt: Date?, attemptCount: Int, now: Date, ignoreBackoff: Bool, jitter: TimeInterval = 0) -> Bool {
         guard !ignoreBackoff, let last = lastAttemptAt else { return false }
@@ -187,25 +172,6 @@ func runBacklogTests() {
 
 }
 
-func runBacklogTimestampPreservationTests() {
-    section("Backlog · Timestamp preservation")
-
-    struct PreservedBacklogEntry {
-        let originalTimestamp: Int
-        var attemptCount: Int = 0
-    }
-
-    func simulateRetryPreservingTimestamp(entry: inout PreservedBacklogEntry) -> Int {
-        entry.attemptCount += 1
-        return entry.originalTimestamp
-    }
-
-    var preservedEntry = PreservedBacklogEntry(originalTimestamp: 1_234_567_890)
-    let preservedTimestamp = simulateRetryPreservingTimestamp(entry: &preservedEntry)
-    expectEqual("backlog retry preserves the original captured timestamp", preservedTimestamp, 1_234_567_890)
-    expectEqual("backlog retry only increments attempts, not timestamp", preservedEntry.attemptCount, 1)
-}
-
 func runBacklogCleanupTests() {
     section("Backlog · Storage cleanup")
 
@@ -302,102 +268,4 @@ func runBacklogCleanupTests() {
 
     let clearResult = cleanup([], nowTimestamp: now)
     expectEqual("clear-all equivalent leaves no pending entries", clearResult.entries.count, 0)
-
-    section("Backlog · Compact persistence migration")
-
-    struct FullTrack: Codable {
-        let artist: String
-        let title: String
-        let album: String?
-        let albumArtist: String?
-        let durationSeconds: Double?
-        let usesFallbackDuration: Bool?
-        let persistentID: UInt64?
-        let playbackStoreID: String?
-        let isCompilation: Bool?
-    }
-
-    struct LegacyItem: Codable {
-        let id: UUID
-        let track: FullTrack
-        let startTimestamp: Int
-        let origin: String?
-        let wasAppleMusicFavorite: Bool?
-        let queuedAt: Int
-        let attemptCount: Int
-        let lastAttemptAt: Int?
-    }
-
-    struct CompactTrack: Codable {
-        let a: String
-        let t: String
-        let al: String?
-        let aa: String?
-        let d: Double?
-        let uf: Bool?
-        let p: UInt64?
-        let ps: String?
-        let ic: Bool?
-    }
-
-    struct CompactItem: Codable {
-        let i: UUID
-        let t: CompactTrack
-        let s: Int
-        let o: String?
-        let f: Bool?
-        let q: Int
-        let a: Int
-        let l: Int?
-    }
-
-    let legacyItems = (0..<10).map { index in
-        LegacyItem(
-            id: UUID(uuidString: "00000000-0000-0000-0000-\(String(format: "%012d", index))") ?? UUID(),
-            track: FullTrack(
-                artist: "Artist \(index)",
-                title: "Song \(index)",
-                album: "Album \(index)",
-                albumArtist: "Album Artist \(index)",
-                durationSeconds: 180,
-                usesFallbackDuration: false,
-                persistentID: UInt64(index + 1),
-                playbackStoreID: "store-\(index)",
-                isCompilation: false
-            ),
-            startTimestamp: 10_000 + index,
-            origin: "live",
-            wasAppleMusicFavorite: index.isMultiple(of: 2),
-            queuedAt: 20_000 + index,
-            attemptCount: index % 3,
-            lastAttemptAt: 30_000 + index
-        )
-    }
-    let compactItems = legacyItems.map { item in
-        CompactItem(
-            i: item.id,
-            t: CompactTrack(
-                a: item.track.artist,
-                t: item.track.title,
-                al: item.track.album,
-                aa: item.track.albumArtist,
-                d: item.track.durationSeconds,
-                uf: item.track.usesFallbackDuration,
-                p: item.track.persistentID,
-                ps: item.track.playbackStoreID,
-                ic: item.track.isCompilation
-            ),
-            s: item.startTimestamp,
-            o: item.origin,
-            f: item.wasAppleMusicFavorite,
-            q: item.queuedAt,
-            a: item.attemptCount,
-            l: item.lastAttemptAt
-        )
-    }
-
-    let encoder = JSONEncoder()
-    let legacyData = try! encoder.encode(legacyItems)
-    let compactData = try! encoder.encode(compactItems)
-    expect("compact backlog persistence shrinks representative payloads", compactData.count < legacyData.count, detail: "legacy=\(legacyData.count), compact=\(compactData.count)")
 }

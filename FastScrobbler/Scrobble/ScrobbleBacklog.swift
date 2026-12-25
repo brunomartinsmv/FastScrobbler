@@ -7,6 +7,19 @@ actor ScrobbleBacklog {
         case playbackHistory
         case recentlyPlayed
         case manual
+
+        static func scrobbleLogSource(for origin: Origin?) -> ScrobbleLogStore.Source {
+            switch origin {
+            case .playbackHistory:
+                return .playbackHistory
+            case .recentlyPlayed:
+                return .recentlyPlayed
+            case .manual:
+                return .manual
+            case .live, .none:
+                return .backlog
+            }
+        }
     }
 
     struct Item: Codable, Hashable, Sendable {
@@ -152,6 +165,7 @@ actor ScrobbleBacklog {
 
     private let logger = Logger(subsystem: "FastScrobbler", category: "ScrobbleBacklog")
     private var isLoaded = false
+    private var hasUnreadableStorage = false
     private var isFlushing = false
     private var items: [Item] = []
 
@@ -197,6 +211,7 @@ actor ScrobbleBacklog {
 
     func clearAll() async {
         await loadIfNeeded()
+        hasUnreadableStorage = false
         guard !items.isEmpty else {
             await save(pruneBeforeWrite: false)
             return
@@ -205,25 +220,11 @@ actor ScrobbleBacklog {
         await save(pruneBeforeWrite: false)
     }
 
-    func enqueue(track: Track, startTimestamp: Int) async {
-        await enqueue(track: track, startTimestamp: startTimestamp, origin: nil)
-    }
-
-    func enqueue(track: Track, startTimestamp: Int, origin: Origin?) async {
-        await enqueue(
-            track: track,
-            startTimestamp: startTimestamp,
-            origin: origin,
-            wasAppleMusicFavorite: nil,
-            allowExactDuplicates: false
-        )
-    }
-
     func enqueue(
         track: Track,
         startTimestamp: Int,
-        origin: Origin?,
-        wasAppleMusicFavorite: Bool?,
+        origin: Origin? = nil,
+        wasAppleMusicFavorite: Bool? = nil,
         allowExactDuplicates: Bool = false
     ) async {
         await loadIfNeeded()
@@ -398,13 +399,15 @@ actor ScrobbleBacklog {
             let client = try LastFMClient()
 
             items.sort(by: { $0.startTimestamp < $1.startTimestamp })
-            var idx = 0
-            while idx < items.count, sentCount < maxItems {
-                var item = items[idx]
+            var attemptedIDs = Set<UUID>()
+            while sentCount < maxItems,
+                  let currentIdx = items.firstIndex(where: { !attemptedIDs.contains($0.id) }) {
+                var item = items[currentIdx]
+                attemptedIDs.insert(item.id)
 
                 if item.startTimestamp <= 0 || item.attemptCount >= 10 {
                     logger.warning("discarding backlog item after \(item.attemptCount, privacy: .public) attempts: \(item.track.artist, privacy: .public) – \(item.track.title, privacy: .public)")
-                    items.remove(at: idx)
+                    items.remove(at: currentIdx)
                     continue
                 }
 
@@ -414,7 +417,6 @@ actor ScrobbleBacklog {
                     let jitter = TimeInterval(Int.random(in: -30...30))
                     if now.timeIntervalSince(last) < baseDelay + jitter {
                         skippedCount += 1
-                        idx += 1
                         continue
                     }
                 }
@@ -439,34 +441,23 @@ actor ScrobbleBacklog {
                             lovedOnLastFM: lovedOnLastFM
                         )
                     )
-                    if idx < items.count, items[idx].id == item.id {
-                        items.remove(at: idx)
-                    } else if let currentIndex = items.firstIndex(where: { $0.id == item.id }) {
+                    if let currentIndex = items.firstIndex(where: { $0.id == item.id }) {
                         items.remove(at: currentIndex)
-                    } else {
-                        // Item was already removed (or the backlog was mutated unexpectedly while awaiting).
                     }
                     sentCount += 1
                 } catch {
                     if let clientError = error as? LastFMClient.ClientError,
                        !clientError.shouldRetryScrobble {
                         logger.warning("discarding non-retryable backlog item: \(error.localizedDescription, privacy: .public)")
-                        if idx < items.count, items[idx].id == item.id {
-                            items.remove(at: idx)
-                        } else if let currentIndex = items.firstIndex(where: { $0.id == item.id }) {
+                        if let currentIndex = items.firstIndex(where: { $0.id == item.id }) {
                             items.remove(at: currentIndex)
                         }
                     } else {
                         item.attemptCount += 1
                         item.lastAttemptAt = now
-                        if idx < items.count, items[idx].id == item.id {
-                            items[idx] = item
-                        } else if let currentIndex = items.firstIndex(where: { $0.id == item.id }) {
+                        if let currentIndex = items.firstIndex(where: { $0.id == item.id }) {
                             items[currentIndex] = item
-                        } else {
-                            // Item was already removed (or the backlog was mutated unexpectedly while awaiting).
                         }
-                        idx += 1
                     }
                     logger.warning("backlog scrobble failed: \(error.localizedDescription, privacy: .public)")
                 }
@@ -481,6 +472,7 @@ actor ScrobbleBacklog {
 
     func replaceItemsForSync(_ syncedItems: [Item]) async {
         await loadIfNeeded()
+        hasUnreadableStorage = false
         items = Self.mergedSyncedItems(local: [], remote: syncedItems)
         await save()
     }
@@ -545,8 +537,16 @@ actor ScrobbleBacklog {
         do {
             let data = try Data(contentsOf: url)
             items = try decodeItems(from: data)
+            hasUnreadableStorage = false
         } catch {
-            items = []
+            if Self.isFileNotFoundError(error) {
+                items = []
+                hasUnreadableStorage = false
+            } else {
+                logger.warning("failed to load scrobble backlog: \(error.localizedDescription, privacy: .public)")
+                hasUnreadableStorage = true
+                return
+            }
         }
 
         let result = pruneItems(now: Date())
@@ -558,6 +558,21 @@ actor ScrobbleBacklog {
 
     private func save(pruneBeforeWrite: Bool = true) async {
         let url = fileURL()
+        if hasUnreadableStorage {
+            do {
+                let data = try Data(contentsOf: url)
+                let diskItems = try decodeItems(from: data)
+                items = Self.mergedSyncedItems(local: items, remote: diskItems)
+                hasUnreadableStorage = false
+            } catch {
+                if Self.isFileNotFoundError(error) {
+                    hasUnreadableStorage = false
+                } else {
+                    logger.warning("skipping backlog write because existing file could not be read or decoded: \(error.localizedDescription, privacy: .public)")
+                    return
+                }
+            }
+        }
         do {
             if pruneBeforeWrite {
                 let result = pruneItems(now: Date())
@@ -577,6 +592,17 @@ actor ScrobbleBacklog {
         } catch {
             logger.warning("failed to persist backlog: \(error.localizedDescription, privacy: .public)")
         }
+    }
+
+    private static func isFileNotFoundError(_ error: Error) -> Bool {
+        if let cocoaError = error as? CocoaError, cocoaError.code == .fileReadNoSuchFile {
+            return true
+        }
+        let nsError = error as NSError
+        if nsError.domain == NSCocoaErrorDomain && nsError.code == NSFileReadNoSuchFileError {
+            return true
+        }
+        return nsError.domain == NSPOSIXErrorDomain && nsError.code == Int(POSIXErrorCode.ENOENT.rawValue)
     }
 
     private func pruneItems(now: Date) -> CleanupResult {
@@ -625,10 +651,6 @@ actor ScrobbleBacklog {
         )
     }
 
-    private func playbackDurationSeconds(for storedTrack: Track, fallbackTrack: Track) -> Int? {
-        RecoveryDuplicateMatcher.playbackDurationSeconds(for: storedTrack, fallbackTrack: fallbackTrack)
-    }
-
     private func fileURL() -> URL {
         sharedFileURL() ?? legacyFileURL()
     }
@@ -671,8 +693,7 @@ actor ScrobbleBacklog {
     }
 
     private func sharedFileURL() -> URL? {
-        FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: "group.com.kevin.FastScrobbler")?
-            .appendingPathComponent("FastScrobblerShared", isDirectory: true)
+        AppGroup.sharedDataDirectoryURL()?
             .appendingPathComponent("scrobble_backlog.json")
     }
 

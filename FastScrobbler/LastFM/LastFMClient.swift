@@ -67,17 +67,6 @@ struct LastFMClient {
         self.baseURL = baseURL
     }
 
-    func getToken() async throws -> String {
-        let json = try await signedCall(
-            method: "auth.getToken",
-            sessionKey: nil,
-            params: [:],
-            httpMethod: "GET"
-        )
-        if let token = json["token"] as? String { return token }
-        throw ClientError.invalidResponse
-    }
-
     func getSession(token: String) async throws -> String {
         let json = try await signedCall(
             method: "auth.getSession",

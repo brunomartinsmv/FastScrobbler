@@ -19,7 +19,7 @@ final class AppModel {
 
     private enum LiveBackgroundScrobbling {
         static let tickIntervalSeconds: TimeInterval = 4
-        static let backlogFlushIntervalSeconds: TimeInterval = 30
+        static let backlogFlushIntervalSeconds: TimeInterval = 60
         static let backgroundTimeSafetyMarginSeconds: TimeInterval = 2
         static let backgroundLastChanceWindowSeconds: TimeInterval = 18
         static let backgroundProjectionWindowSeconds: TimeInterval = 45
@@ -147,6 +147,7 @@ final class AppModel {
     }
 
     func handleWillEnterForeground() {
+        UserDefaults.standard.removeObject(forKey: Keys.lastEnteredBackgroundAt)
         stopLiveBackgroundScrobbleLoop()
         BackgroundTaskManager.shared.endLiveScrobbleGracePeriod()
         observer.resumePolling()
@@ -333,7 +334,7 @@ final class AppModel {
                     track: item.track,
                     startTimestamp: item.startTimestamp,
                     scrobbledAt: item.scrobbledAt,
-                    source: scrobbleLogSource(for: item.origin),
+                    source: ScrobbleBacklog.Origin.scrobbleLogSource(for: item.origin),
                     lovedOnLastFM: item.lovedOnLastFM,
                     allowExactDuplicates: !preventDuplicates
                 )
@@ -513,7 +514,7 @@ final class AppModel {
 
         let now = Date()
         if !force {
-            let lastFlush = UserDefaults.standard.object(forKey: Keys.lastBacklogFlushAt) as? Date
+            let lastFlush = AppGroup.userDefaults.object(forKey: Keys.lastBacklogFlushAt) as? Date
             if let lastFlush, now.timeIntervalSince(lastFlush) < 60 {
                 return ScrobbleBacklog.FlushResult(
                     sentCount: 0,
@@ -524,7 +525,7 @@ final class AppModel {
             }
         }
 
-        UserDefaults.standard.set(now, forKey: Keys.lastBacklogFlushAt)
+        AppGroup.userDefaults.set(now, forKey: Keys.lastBacklogFlushAt)
 
         let result = await backlog.flush(sessionKey: sessionKey)
         let preventDuplicates = ProSettings.preventDuplicateScrobblesEnabled()
@@ -533,7 +534,7 @@ final class AppModel {
                 track: item.track,
                 startTimestamp: item.startTimestamp,
                 scrobbledAt: item.scrobbledAt,
-                source: scrobbleLogSource(for: item.origin),
+                source: ScrobbleBacklog.Origin.scrobbleLogSource(for: item.origin),
                 lovedOnLastFM: item.lovedOnLastFM,
                 allowExactDuplicates: !preventDuplicates
             )
@@ -548,19 +549,6 @@ final class AppModel {
         guard storedVersion < currentMigrationVersion else { return }
         await runStorageMaintenanceNow()
         AppGroup.userDefaults.set(currentMigrationVersion, forKey: Keys.storageMigrationVersion)
-    }
-
-    private func scrobbleLogSource(for origin: ScrobbleBacklog.Origin?) -> ScrobbleLogStore.Source {
-        switch origin {
-        case .playbackHistory:
-            return .playbackHistory
-        case .recentlyPlayed:
-            return .recentlyPlayed
-        case .manual:
-            return .manual
-        case .live, .none:
-            return .backlog
-        }
     }
 
     private func reviewEntryWouldDuplicateExistingScrobble(_ entry: ListeningHistoryReviewStore.Entry) async -> Bool {

@@ -99,7 +99,9 @@ final class AppModel {
         if let sessionKey = auth.sessionKey {
             await auth.refreshUserInfoIfNeeded()
             UserDefaults.standard.removeObject(forKey: Keys.lastEnteredBackgroundAt)
-            await flushBacklogIfNeeded(sessionKey: sessionKey)
+            if !engine.isUserPaused {
+                await flushBacklogIfNeeded(sessionKey: sessionKey)
+            }
             BackgroundTaskManager.shared.scheduleProcessingIfNeeded()
         }
 
@@ -122,15 +124,17 @@ final class AppModel {
         guard UserDefaults.standard.bool(forKey: Keys.hasSeenSetup) else { return }
 
         observer.refreshOnceIfAuthorized()
-        if let sessionKey = auth.sessionKey {
+        if !engine.isUserPaused, let sessionKey = auth.sessionKey {
             let result = await backlog.flush(sessionKey: sessionKey)
+            let preventDuplicates = ProSettings.preventDuplicateScrobblesEnabled()
             for item in result.sentItems {
                 scrobbleLog.record(
                     track: item.track,
                     startTimestamp: item.startTimestamp,
                     scrobbledAt: item.scrobbledAt,
-                    source: scrobbleLogSource(for: item.origin),
-                    lovedOnLastFM: item.lovedOnLastFM
+                    source: ScrobbleBacklog.Origin.scrobbleLogSource(for: item.origin),
+                    lovedOnLastFM: item.lovedOnLastFM,
+                    allowExactDuplicates: !preventDuplicates
                 )
             }
         }
@@ -160,6 +164,16 @@ final class AppModel {
 
     @discardableResult
     private func flushBacklogIfNeeded(sessionKey: String, force: Bool = false) async -> ScrobbleBacklog.FlushResult {
+        guard !engine.isUserPaused else {
+            let pending = await backlog.pendingCount()
+            return ScrobbleBacklog.FlushResult(
+                sentCount: 0,
+                skippedCount: 0,
+                remainingCount: pending,
+                sentItems: []
+            )
+        }
+
         let pending = await backlog.pendingCount()
         guard pending > 0 else {
             return ScrobbleBacklog.FlushResult(sentCount: 0, skippedCount: 0, remainingCount: 0, sentItems: [])
@@ -181,13 +195,15 @@ final class AppModel {
         UserDefaults.standard.set(now, forKey: Keys.lastBacklogFlushAt)
 
         let result = await backlog.flush(sessionKey: sessionKey)
+        let preventDuplicates = ProSettings.preventDuplicateScrobblesEnabled()
         for item in result.sentItems {
             scrobbleLog.record(
                 track: item.track,
                 startTimestamp: item.startTimestamp,
                 scrobbledAt: item.scrobbledAt,
-                source: scrobbleLogSource(for: item.origin),
-                lovedOnLastFM: item.lovedOnLastFM
+                source: ScrobbleBacklog.Origin.scrobbleLogSource(for: item.origin),
+                lovedOnLastFM: item.lovedOnLastFM,
+                allowExactDuplicates: !preventDuplicates
             )
         }
         return result
@@ -199,18 +215,5 @@ final class AppModel {
         guard storedVersion < currentMigrationVersion else { return }
         await runStorageMaintenanceNow()
         AppGroup.userDefaults.set(currentMigrationVersion, forKey: Keys.storageMigrationVersion)
-    }
-
-    private func scrobbleLogSource(for origin: ScrobbleBacklog.Origin?) -> ScrobbleLogStore.Source {
-        switch origin {
-        case .playbackHistory:
-            return .playbackHistory
-        case .recentlyPlayed:
-            return .recentlyPlayed
-        case .manual:
-            return .manual
-        case .live, .none:
-            return .backlog
-        }
     }
 }

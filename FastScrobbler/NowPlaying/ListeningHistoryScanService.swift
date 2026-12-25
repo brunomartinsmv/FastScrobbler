@@ -171,64 +171,34 @@ enum ListeningHistoryScanService {
             "listening-history scan complete: deliveryMode=\(String(describing: deliveryMode), privacy: .public) playbackImported=\(totalImported, privacy: .public) recentImported=\(recentImportResult.importedCount, privacy: .public) queuedPlayback=\(queuedPlaybackHistoryCount, privacy: .public) queuedRecent=\(queuedRecentTrackCount, privacy: .public) skippedDuplicates=\(totalSkippedDuplicates, privacy: .public) retryRan=\(playbackHistoryRetryRan, privacy: .public) newestObservedPlayedAt=\(String(describing: newestObservedPlayedAt), privacy: .public)"
         )
 
-        if deliveryMode == .queueForConfirmation {
-            return Result(
-                deliveryMode: deliveryMode,
-                importedCount: totalImported,
-                importedRecentTrackCount: recentImportResult.importedCount,
-                flushedPlaybackHistoryCount: 0,
-                flushedRecentTrackCount: 0,
-                queuedPlaybackHistoryCount: queuedPlaybackHistoryCount,
-                queuedRecentTrackCount: queuedRecentTrackCount,
-                pendingReviewCount: pendingReviewCount,
-                skippedDuplicateCount: totalSkippedDuplicates,
-                recentTracksAuthorizationUnavailable: recentImportResult.isAuthorizationUnavailable,
-                recentTracksStatus: recentImportResult.status
-            )
-        }
-
-        let shouldSuppressFlushWhilePaused = isUserPaused && pauseBehavior == .respectPause
-        guard let sessionKey, !shouldSuppressFlushWhilePaused else {
-            return Result(
-                deliveryMode: deliveryMode,
-                importedCount: totalImported,
-                importedRecentTrackCount: recentImportResult.importedCount,
-                flushedPlaybackHistoryCount: 0,
-                flushedRecentTrackCount: 0,
-                queuedPlaybackHistoryCount: queuedPlaybackHistoryCount,
-                queuedRecentTrackCount: queuedRecentTrackCount,
-                pendingReviewCount: pendingReviewCount,
-                skippedDuplicateCount: totalSkippedDuplicates,
-                recentTracksAuthorizationUnavailable: recentImportResult.isAuthorizationUnavailable,
-                recentTracksStatus: recentImportResult.status
-            )
-        }
-
         var totalFlushedPlaybackHistoryCount = 0
         var totalFlushedRecentTrackCount = 0
-        for _ in 0..<Limits.maxFlushBatches {
-            if Task.isCancelled { break }
+        let shouldSuppressFlushWhilePaused = isUserPaused && pauseBehavior == .respectPause
+        if deliveryMode == .autoSubmit, let sessionKey, !shouldSuppressFlushWhilePaused {
+            for _ in 0..<Limits.maxFlushBatches {
+                if Task.isCancelled { break }
 
-            let flushResult = await flushBacklog(
-                backlog: backlog,
-                scrobbleLog: scrobbleLog,
-                sessionKey: sessionKey,
-                recordSuccessfulScrobble: recordSuccessfulScrobble
-            )
-            let flushedPlaybackHistoryCount = flushResult.sentItems.reduce(into: 0) { count, item in
-                if item.origin == .playbackHistory {
-                    count += 1
+                let flushResult = await flushBacklog(
+                    backlog: backlog,
+                    scrobbleLog: scrobbleLog,
+                    sessionKey: sessionKey,
+                    recordSuccessfulScrobble: recordSuccessfulScrobble
+                )
+                let flushedPlaybackHistoryCount = flushResult.sentItems.reduce(into: 0) { count, item in
+                    if item.origin == .playbackHistory {
+                        count += 1
+                    }
                 }
-            }
-            let flushedRecentTrackCount = flushResult.sentItems.reduce(into: 0) { count, item in
-                if item.origin == .recentlyPlayed {
-                    count += 1
+                let flushedRecentTrackCount = flushResult.sentItems.reduce(into: 0) { count, item in
+                    if item.origin == .recentlyPlayed {
+                        count += 1
+                    }
                 }
-            }
 
-            guard flushedPlaybackHistoryCount > 0 || flushedRecentTrackCount > 0 else { break }
-            totalFlushedPlaybackHistoryCount += flushedPlaybackHistoryCount
-            totalFlushedRecentTrackCount += flushedRecentTrackCount
+                guard flushedPlaybackHistoryCount > 0 || flushedRecentTrackCount > 0 else { break }
+                totalFlushedPlaybackHistoryCount += flushedPlaybackHistoryCount
+                totalFlushedRecentTrackCount += flushedRecentTrackCount
+            }
         }
 
         return Result(
@@ -266,26 +236,13 @@ enum ListeningHistoryScanService {
                 track: item.track,
                 startTimestamp: item.startTimestamp,
                 scrobbledAt: item.scrobbledAt,
-                source: scrobbleLogSource(for: item.origin),
+                source: ScrobbleBacklog.Origin.scrobbleLogSource(for: item.origin),
                 lovedOnLastFM: item.lovedOnLastFM,
                 allowExactDuplicates: !preventDuplicates
             )
             recordSuccessfulScrobble?()
         }
         return result
-    }
-
-    private static func scrobbleLogSource(for origin: ScrobbleBacklog.Origin?) -> ScrobbleLogStore.Source {
-        switch origin {
-        case .playbackHistory:
-            return .playbackHistory
-        case .recentlyPlayed:
-            return .recentlyPlayed
-        case .manual:
-            return .manual
-        case .live, .none:
-            return .backlog
-        }
     }
 
     private static func importPlaybackHistory(

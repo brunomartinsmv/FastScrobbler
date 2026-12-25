@@ -256,8 +256,8 @@ final class AppleMusicNowPlayingObserver: ObservableObject {
         let artist = parts.count > 1 ? parts[1] : ""
         let title = parts.count > 2 ? parts[2] : ""
         let album = parts.count > 3 ? parts[3] : ""
-        let duration = parts.count > 4 ? TimeInterval(parts[4]) ?? 0 : 0
-        let position = parts.count > 5 ? TimeInterval(parts[5]) ?? 0 : 0
+        let duration = parts.count > 4 ? parseAppleScriptTimeInterval(parts[4]) ?? 0 : 0
+        let position = parts.count > 5 ? parseAppleScriptTimeInterval(parts[5]) ?? 0 : 0
         let albumArtist = parts.count > 6 ? parts[6] : ""
         let isCompilation = parts.count > 7 ? parseAppleScriptBool(parts[7]) : nil
         let streamTitle = parts.count > 8 ? parts[8] : ""
@@ -413,6 +413,29 @@ final class AppleMusicNowPlayingObserver: ObservableObject {
             }
         }
 
+        return nil
+    }
+
+    nonisolated private static func parseAppleScriptTimeInterval(_ value: String) -> TimeInterval? {
+        let trimmed = value.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        if let parsed = TimeInterval(trimmed) {
+            return parsed
+        }
+        // AppleScript coerces real values using the macOS Region decimal separator (e.g. "215,43").
+        if trimmed.contains(",") {
+            let normalized: String
+            if let lastComma = trimmed.lastIndex(of: ","),
+               let lastDot = trimmed.lastIndex(of: "."),
+               lastComma > lastDot {
+                normalized = trimmed
+                    .replacingOccurrences(of: ".", with: "")
+                    .replacingOccurrences(of: ",", with: ".")
+            } else {
+                normalized = trimmed.replacingOccurrences(of: ",", with: ".")
+            }
+            return TimeInterval(normalized)
+        }
         return nil
     }
 

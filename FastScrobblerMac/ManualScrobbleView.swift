@@ -36,7 +36,9 @@ struct ManualScrobbleView: View {
     @State private var errorText: String?
     @State private var now = Date()
 
-    private static let twoWeeksAgo: Date = Calendar.current.date(byAdding: .day, value: -14, to: Date()) ?? Date()
+    private var twoWeeksAgo: Date {
+        Date().addingTimeInterval(-14 * 24 * 60 * 60)
+    }
 
     private func localized(_ key: String) -> String {
         NSLocalizedString(key, comment: "")
@@ -119,6 +121,9 @@ struct ManualScrobbleView: View {
             }
             .padding()
         }
+        .onReceive(Timer.publish(every: 60, on: .main, in: .common).autoconnect()) { date in
+            now = date
+        }
         .onValueChange(of: artist) { artist = truncated($0) }
         .onValueChange(of: title) { title = truncated($0) }
         .onValueChange(of: album) { album = truncated($0) }
@@ -165,7 +170,7 @@ struct ManualScrobbleView: View {
                     DatePicker(
                         localized("Date & Time"),
                         selection: $customDate,
-                        in: Self.twoWeeksAgo...Date(),
+                        in: twoWeeksAgo...Date(),
                         displayedComponents: [.date, .hourAndMinute]
                     )
                     Text(localized("Last.fm will reject scrobbles older than two weeks."))
@@ -220,7 +225,7 @@ struct ManualScrobbleView: View {
                     .foregroundColor(.secondary)
             }
             HStack(spacing: 8) {
-                Text(RelativeScrobbleTimeFormatter.string(from: displayDate(for: entry), to: now))
+                Text(RelativeScrobbleTimeFormatter.string(from: entry.scrobbledAt, to: now))
                 if entry.lovedOnLastFM == true {
                     Text("Loved")
                         .padding(.horizontal, 8)
@@ -229,36 +234,12 @@ struct ManualScrobbleView: View {
                         .background(Color.red)
                         .clipShape(Capsule())
                 }
-                if entry.source != .live && entry.source != .manual {
-                    Text(sourceLabel(entry.source))
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 2)
-                        .background(Color.secondary.opacity(0.15))
-                        .clipShape(Capsule())
-                }
                 Spacer()
             }
             .font(.caption)
             .foregroundColor(.secondary)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
-    }
-
-    private func sourceLabel(_ source: ScrobbleLogStore.Source) -> String {
-        switch source {
-        case .live: return ""
-        case .backlog: return NSLocalizedString("Backlog", comment: "")
-        case .playbackHistory: return NSLocalizedString("Listening History", comment: "")
-        case .recentlyPlayed: return NSLocalizedString("Recently Played API", comment: "")
-        case .manual: return NSLocalizedString("Manual", comment: "")
-        }
-    }
-
-    private func displayDate(for entry: ScrobbleLogStore.Entry) -> Date {
-        if entry.source == .playbackHistory || entry.source == .recentlyPlayed {
-            return Date(timeIntervalSince1970: TimeInterval(entry.startTimestamp))
-        }
-        return entry.scrobbledAt
     }
 
     private func macField(_ label: String, text: Binding<String>) -> some View {
@@ -284,6 +265,7 @@ struct ManualScrobbleView: View {
                     albumArtist: albumArtist.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : albumArtist,
                     timestamp: ts
                 )
+                now = Date()
                 isSubmitting = false
                 withAnimation(.easeOut(duration: 0.25)) {
                     isSubmitted = true

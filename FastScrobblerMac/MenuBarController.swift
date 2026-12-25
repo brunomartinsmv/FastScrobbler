@@ -127,6 +127,7 @@ final class MenuBarController: NSObject, NSPopoverDelegate {
         }
 
         if event.type == .rightMouseUp {
+            closePopoverIfShown()
             statusItem.menu = quitMenu
             statusItem.button?.performClick(nil)
             statusItem.menu = nil
@@ -198,6 +199,12 @@ final class MenuBarController: NSObject, NSPopoverDelegate {
                    event.keyCode == 53 {
                     self.closePopoverIfShown()
                     return nil
+                }
+
+                // Let statusItemClicked handle clicks on the menu bar button so it closes cleanly
+                // on leftMouseUp instead of closing on leftMouseDown and immediately reopening.
+                if event.window === self.statusItem.button?.window {
+                    return event
                 }
 
                 if !self.isWindowPopoverOrDescendant(event.window) {

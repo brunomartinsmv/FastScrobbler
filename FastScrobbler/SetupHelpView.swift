@@ -213,8 +213,8 @@ struct SetupHelpView: View {
                     screenContent
                         .navigationTitle("")
                         .navigationBarTitleDisplayMode(.inline)
+                        .toolbar(.hidden, for: .navigationBar)
                 }
-                .toolbar(.hidden, for: .navigationBar)
                 .interactiveDismissDisabled(true)
             } else {
                 screenContent

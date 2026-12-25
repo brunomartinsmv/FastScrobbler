@@ -151,8 +151,12 @@ final class AppLanguageStore: ObservableObject {
         let bundleURL = URL(fileURLWithPath: Bundle.main.bundlePath)
         let config = NSWorkspace.OpenConfiguration()
         config.createsNewApplicationInstance = true
-        NSWorkspace.shared.openApplication(at: bundleURL, configuration: config)
-        NSApp.terminate(nil)
+        NSWorkspace.shared.openApplication(at: bundleURL, configuration: config) { _, error in
+            guard error == nil else { return }
+            DispatchQueue.main.async {
+                NSApp.terminate(nil)
+            }
+        }
     }
 }
 

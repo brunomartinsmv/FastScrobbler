@@ -47,15 +47,6 @@ struct RemoveBracketsSettingsPage: View {
             }
         }
 
-        var toggleLabel: String {
-            switch self {
-            case .songTitles:
-                localized("Remove brackets in song titles")
-            case .albumTitles:
-                localized("Remove brackets in album titles")
-            }
-        }
-
         var descriptionText: String {
             switch self {
             case .songTitles:
@@ -245,10 +236,10 @@ struct RemoveBracketsSettingsPage: View {
 #if os(iOS)
         Toggle(isOn: removeBracketsEnabledBinding) {
             if pro.isPro {
-                Text(target.toggleLabel)
+                Text(target.settingsLabel)
             } else {
                 HStack {
-                    Text(target.toggleLabel)
+                    Text(target.settingsLabel)
                         .foregroundStyle(.secondary)
                     Spacer()
                     ProFeatureBadge()
@@ -258,7 +249,7 @@ struct RemoveBracketsSettingsPage: View {
         .disabled(!pro.isPro)
         .tint(proYellow)
 #else
-        Toggle(target.toggleLabel, isOn: removeBracketsEnabledBinding)
+        Toggle(target.settingsLabel, isOn: removeBracketsEnabledBinding)
 #endif
         Text(target.descriptionText)
             .font(.footnote)

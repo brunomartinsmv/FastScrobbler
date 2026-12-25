@@ -223,6 +223,8 @@ IOS_APP_SOURCES = (SHARED_CORE_SOURCES + %w[
   FastScrobbler/AppDelegate.swift
   FastScrobbler/AppleMusicAPISettingsPage.swift
   FastScrobbler/BackgroundTaskManager.swift
+  FastScrobbler/FullscreenNowPlayingView.swift
+  FastScrobbler/ICloudSyncCoordinator.swift
   FastScrobbler/Intents/ControlWidgetStatus.swift
   FastScrobbler/Intents/ScrobbleShortcutsIntents.swift
   FastScrobbler/LiveActivity/LiveActivityManager.swift

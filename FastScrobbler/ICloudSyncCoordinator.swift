@@ -258,6 +258,7 @@ private enum SyncedSettingsStore {
         let localMetadata = loadLocalMetadata()
         let isFirstCapture = localMetadata.entries.isEmpty
         var existingByKey = Dictionary(uniqueKeysWithValues: localMetadata.entries.map { ($0.key, $0) })
+        var didChange = false
 
         for definition in definitions {
             let currentValue = definition.read()
@@ -271,10 +272,13 @@ private enum SyncedSettingsStore {
                 value: currentValue,
                 updatedAt: isFirstCapture ? Date.distantPast : now
             )
+            didChange = true
         }
 
         let payload = Payload(entries: sortedEntries(Array(existingByKey.values)))
-        saveLocalMetadata(payload)
+        if didChange {
+            saveLocalMetadata(payload)
+        }
         return payload
     }
 
@@ -311,7 +315,12 @@ private enum SyncedSettingsStore {
     }
 
     private static func saveLocalMetadata(_ payload: Payload) {
-        guard let data = try? JSONEncoder().encode(payload) else { return }
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        guard let data = try? encoder.encode(payload) else { return }
+        if AppGroup.userDefaults.data(forKey: localMetadataKey) == data {
+            return
+        }
         AppGroup.userDefaults.set(data, forKey: localMetadataKey)
     }
 
@@ -373,8 +382,14 @@ final class ICloudSyncCoordinator: NSObject, ObservableObject {
         return encoder
     }()
 
+    private enum CloudReadResult<Value> {
+        case loaded(Value)
+        case missing
+        case unavailable
+    }
+
     private var hasStarted = false
-    private var isApplyingCloudState = false
+    private var cloudApplyDepth = 0
     private var metadataQuery: NSMetadataQuery?
     private var observers: [NSObjectProtocol] = []
     private var localPushTask: Task<Void, Never>?
@@ -569,7 +584,7 @@ final class ICloudSyncCoordinator: NSObject, ObservableObject {
 
     private func schedulePush() {
         guard isSyncEnabled else { return }
-        guard !isApplyingCloudState else { return }
+        guard cloudApplyDepth == 0 else { return }
         guard syncDirectoryURL() != nil else { return }
 
         localPushTask?.cancel()
@@ -619,33 +634,90 @@ final class ICloudSyncCoordinator: NSObject, ObservableObject {
         let localScrobbleLog = ScrobbleLogStore.shared.syncedEntriesSnapshot()
         let localPlaybackHistoryState = PlaybackHistoryImporter.shared.exportSyncState()
 
-        let cloudSettings: SyncedSettingsStore.Payload? = readPayload(fileName: FileName.settings)
-        let cloudBacklog: SyncedBacklogPayload? = readPayload(fileName: FileName.backlog)
-        let cloudScrobbleLog: SyncedScrobbleLogPayload? = readPayload(fileName: FileName.scrobbleLog)
-        let cloudImporterState: SyncedImporterStatePayload? = readPayload(fileName: FileName.importerState)
+        let cloudSettingsResult: CloudReadResult<SyncedSettingsStore.Payload> = readPayload(fileName: FileName.settings)
+        let cloudBacklogResult: CloudReadResult<SyncedBacklogPayload> = readPayload(fileName: FileName.backlog)
+        let cloudScrobbleLogResult: CloudReadResult<SyncedScrobbleLogPayload> = readPayload(fileName: FileName.scrobbleLog)
+        let cloudImporterStateResult: CloudReadResult<SyncedImporterStatePayload> = readPayload(fileName: FileName.importerState)
 
-        let mergedSettings = SyncedSettingsStore.merged(local: localSettings, remote: cloudSettings)
-        let mergedBacklogItems = ScrobbleBacklog.mergedSyncedItems(local: localBacklog, remote: cloudBacklog?.items ?? [])
-        let mergedScrobbleLogEntries = ScrobbleLogStore.mergedSyncedEntries(local: localScrobbleLog, remote: cloudScrobbleLog?.entries ?? [])
-        let mergedPlaybackHistoryState = mergePlaybackHistoryState(local: localPlaybackHistoryState, remote: cloudImporterState?.playbackHistory)
+        let mergedSettings: SyncedSettingsStore.Payload?
+        switch cloudSettingsResult {
+        case .loaded(let remote):
+            mergedSettings = SyncedSettingsStore.merged(local: localSettings, remote: remote)
+        case .missing:
+            mergedSettings = localSettings
+        case .unavailable:
+            mergedSettings = nil
+        }
 
-        isApplyingCloudState = true
-        SyncedSettingsStore.apply(mergedSettings)
-        await ScrobbleBacklog.shared.replaceItemsForSync(mergedBacklogItems)
-        ScrobbleLogStore.shared.replaceEntriesForSync(mergedScrobbleLogEntries)
-        PlaybackHistoryImporter.shared.mergeSyncState(mergedPlaybackHistoryState)
-        isApplyingCloudState = false
+        let mergedBacklogItems: [ScrobbleBacklog.Item]?
+        switch cloudBacklogResult {
+        case .loaded(let remote):
+            mergedBacklogItems = ScrobbleBacklog.mergedSyncedItems(local: localBacklog, remote: remote.items)
+        case .missing:
+            mergedBacklogItems = localBacklog
+        case .unavailable:
+            mergedBacklogItems = nil
+        }
+
+        let mergedScrobbleLogEntries: [ScrobbleLogStore.Entry]?
+        switch cloudScrobbleLogResult {
+        case .loaded(let remote):
+            mergedScrobbleLogEntries = ScrobbleLogStore.mergedSyncedEntries(local: localScrobbleLog, remote: remote.entries)
+        case .missing:
+            mergedScrobbleLogEntries = localScrobbleLog
+        case .unavailable:
+            mergedScrobbleLogEntries = nil
+        }
+
+        let mergedPlaybackHistoryState: PlaybackHistoryImporter.SyncState?
+        switch cloudImporterStateResult {
+        case .loaded(let remote):
+            mergedPlaybackHistoryState = mergePlaybackHistoryState(local: localPlaybackHistoryState, remote: remote.playbackHistory)
+        case .missing:
+            mergedPlaybackHistoryState = localPlaybackHistoryState
+        case .unavailable:
+            mergedPlaybackHistoryState = nil
+        }
+
+        cloudApplyDepth += 1
+        defer {
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.cloudApplyDepth = max(0, self.cloudApplyDepth - 1)
+            }
+        }
+
+        if case .loaded = cloudSettingsResult, let mergedSettings {
+            SyncedSettingsStore.apply(mergedSettings)
+        }
+        if case .loaded = cloudBacklogResult, let mergedBacklogItems {
+            await ScrobbleBacklog.shared.replaceItemsForSync(mergedBacklogItems)
+        }
+        if case .loaded = cloudScrobbleLogResult, let mergedScrobbleLogEntries {
+            ScrobbleLogStore.shared.replaceEntriesForSync(mergedScrobbleLogEntries)
+        }
+        if case .loaded = cloudImporterStateResult, let mergedPlaybackHistoryState {
+            PlaybackHistoryImporter.shared.mergeSyncState(mergedPlaybackHistoryState)
+        }
 
         logger.info("applied merged iCloud state (\(reason, privacy: .public))")
 
-        await writePayload(mergedSettings, fileName: FileName.settings, reason: reason)
-        await writePayload(SyncedBacklogPayload(items: mergedBacklogItems), fileName: FileName.backlog, reason: reason)
-        await writePayload(SyncedScrobbleLogPayload(entries: mergedScrobbleLogEntries), fileName: FileName.scrobbleLog, reason: reason)
-        await writePayload(
-            SyncedImporterStatePayload(playbackHistory: mergedPlaybackHistoryState),
-            fileName: FileName.importerState,
-            reason: reason
-        )
+        if let mergedSettings {
+            await writePayload(mergedSettings, fileName: FileName.settings, reason: reason)
+        }
+        if let mergedBacklogItems {
+            await writePayload(SyncedBacklogPayload(items: mergedBacklogItems), fileName: FileName.backlog, reason: reason)
+        }
+        if let mergedScrobbleLogEntries {
+            await writePayload(SyncedScrobbleLogPayload(entries: mergedScrobbleLogEntries), fileName: FileName.scrobbleLog, reason: reason)
+        }
+        if let mergedPlaybackHistoryState {
+            await writePayload(
+                SyncedImporterStatePayload(playbackHistory: mergedPlaybackHistoryState),
+                fileName: FileName.importerState,
+                reason: reason
+            )
+        }
         hasCloudData = cloudDataExists()
     }
 
@@ -666,18 +738,57 @@ final class ICloudSyncCoordinator: NSObject, ObservableObject {
         return merged
     }
 
-    private func readPayload<T: Decodable>(fileName: String) -> T? {
-        guard let fileURL = syncDirectoryURL()?.appendingPathComponent(fileName),
-              let data = try? Data(contentsOf: fileURL) else {
-            return nil
+    private func readPayload<T: Decodable>(fileName: String) -> CloudReadResult<T> {
+        guard let directoryURL = syncDirectoryURL() else {
+            return .unavailable
+        }
+
+        let fm = FileManager.default
+        let fileURL = directoryURL.appendingPathComponent(fileName)
+        let placeholderURL = directoryURL.appendingPathComponent(".\(fileName).icloud")
+
+        if !fm.fileExists(atPath: fileURL.path), fm.fileExists(atPath: placeholderURL.path) {
+            try? fm.startDownloadingUbiquitousItem(at: placeholderURL)
+            try? fm.startDownloadingUbiquitousItem(at: fileURL)
+            logger.info("iCloud payload \(fileName, privacy: .public) is not downloaded yet; requested download")
+            return .unavailable
+        }
+
+        if let values = try? fileURL.resourceValues(forKeys: [.ubiquitousItemDownloadingStatusKey]),
+           values.ubiquitousItemDownloadingStatus == .notDownloaded {
+            try? fm.startDownloadingUbiquitousItem(at: fileURL)
+            logger.info("iCloud payload \(fileName, privacy: .public) has status notDownloaded; requested download")
+            return .unavailable
+        }
+
+        let data: Data
+        do {
+            data = try Data(contentsOf: fileURL)
+        } catch {
+            if Self.isFileNotFoundError(error) {
+                return .missing
+            }
+            logger.warning("failed to read iCloud payload \(fileName, privacy: .public): \(error.localizedDescription, privacy: .public)")
+            return .unavailable
         }
 
         do {
-            return try JSONDecoder().decode(T.self, from: data)
+            return .loaded(try JSONDecoder().decode(T.self, from: data))
         } catch {
             logger.warning("failed to decode iCloud payload \(fileName, privacy: .public): \(error.localizedDescription, privacy: .public)")
-            return nil
+            return .unavailable
         }
+    }
+
+    private static func isFileNotFoundError(_ error: Error) -> Bool {
+        if let cocoaError = error as? CocoaError, cocoaError.code == .fileReadNoSuchFile {
+            return true
+        }
+        let nsError = error as NSError
+        if nsError.domain == NSCocoaErrorDomain && nsError.code == NSFileReadNoSuchFileError {
+            return true
+        }
+        return nsError.domain == NSPOSIXErrorDomain && nsError.code == Int(POSIXErrorCode.ENOENT.rawValue)
     }
 
     private func writePayload<T: Encodable>(_ payload: T, fileName: String, reason: String) async {
@@ -686,8 +797,11 @@ final class ICloudSyncCoordinator: NSObject, ObservableObject {
         do {
             let data = try encoder.encode(payload)
             let fileURL = directoryURL.appendingPathComponent(fileName)
-            let existingData = lastWrittenDataByFile[fileName] ?? (try? Data(contentsOf: fileURL))
-            guard existingData != data else { return }
+            let existingData = try? Data(contentsOf: fileURL)
+            guard existingData != data else {
+                lastWrittenDataByFile[fileName] = data
+                return
+            }
 
             try FileManager.default.createDirectory(at: directoryURL, withIntermediateDirectories: true)
             try data.write(to: fileURL, options: [.atomic])
@@ -708,7 +822,9 @@ final class ICloudSyncCoordinator: NSObject, ObservableObject {
 
         for fileName in FileName.all {
             let fileURL = directoryURL.appendingPathComponent(fileName)
-            if FileManager.default.fileExists(atPath: fileURL.path) {
+            let placeholderURL = directoryURL.appendingPathComponent(".\(fileName).icloud")
+            if FileManager.default.fileExists(atPath: fileURL.path)
+                || FileManager.default.fileExists(atPath: placeholderURL.path) {
                 return true
             }
         }
@@ -717,32 +833,6 @@ final class ICloudSyncCoordinator: NSObject, ObservableObject {
     }
 
     private func maxOptionalDate(_ lhs: Date?, _ rhs: Date?) -> Date? {
-        switch (lhs, rhs) {
-        case let (.some(left), .some(right)):
-            return max(left, right)
-        case (.some, .none):
-            return lhs
-        case (.none, .some):
-            return rhs
-        case (.none, .none):
-            return nil
-        }
-    }
-
-    private func minOptionalDate(_ lhs: Date?, _ rhs: Date?) -> Date? {
-        switch (lhs, rhs) {
-        case let (.some(left), .some(right)):
-            return min(left, right)
-        case (.some, .none):
-            return lhs
-        case (.none, .some):
-            return rhs
-        case (.none, .none):
-            return nil
-        }
-    }
-
-    private func maxOptionalInt(_ lhs: Int?, _ rhs: Int?) -> Int? {
         switch (lhs, rhs) {
         case let (.some(left), .some(right)):
             return max(left, right)
