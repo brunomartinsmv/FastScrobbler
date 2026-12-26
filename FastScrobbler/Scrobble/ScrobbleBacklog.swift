@@ -1,6 +1,43 @@
 import Foundation
 import OSLog
 
+enum StoredFile {
+    enum ReadResult<Value> {
+        case loaded(Value)
+        case missing
+        /// The file exists but could not be read right now. Callers must not overwrite it.
+        case unreadable
+    }
+
+    /// Reads and decodes a file. A file that can be read but not decoded is renamed, so saving cannot destroy it.
+    static func read<Value>(_ url: URL, logger: Logger, decode: (Data) throws -> Value) -> ReadResult<Value> {
+        let data: Data
+        do {
+            data = try Data(contentsOf: url)
+        } catch CocoaError.fileReadNoSuchFile {
+            return .missing
+        } catch {
+            logger.warning("failed to read \(url.lastPathComponent, privacy: .public): \(error.localizedDescription, privacy: .public)")
+            return .unreadable
+        }
+
+        do {
+            return .loaded(try decode(data))
+        } catch {
+            logger.warning("failed to decode \(url.lastPathComponent, privacy: .public): \(error.localizedDescription, privacy: .public)")
+        }
+
+        do {
+            let backupURL = url.appendingPathExtension("corrupt-\(UUID().uuidString)")
+            try FileManager.default.moveItem(at: url, to: backupURL)
+            return .missing
+        } catch {
+            logger.warning("failed to set aside \(url.lastPathComponent, privacy: .public): \(error.localizedDescription, privacy: .public)")
+            return .unreadable
+        }
+    }
+}
+
 actor ScrobbleBacklog {
     enum Origin: String, Codable, Sendable {
         case live
@@ -210,6 +247,7 @@ actor ScrobbleBacklog {
 
     func clearAll() async {
         await loadIfNeeded()
+        isLoaded = true // An explicit clear may replace a file that could not be read.
         guard !items.isEmpty else {
             save(pruneBeforeWrite: false)
             return
@@ -755,7 +793,6 @@ actor ScrobbleBacklog {
 
     private func loadIfNeeded() async {
         guard !isLoaded else { return }
-        isLoaded = true
         loadTombstones()
 
         if let sharedURL = sharedFileURL() {
@@ -773,13 +810,25 @@ actor ScrobbleBacklog {
             }
         }
 
-        let url = fileURL()
-        do {
-            let data = try Data(contentsOf: url)
-            items = try decodeItems(from: data)
-        } catch {
-            items = []
+        switch StoredFile.read(fileURL(), logger: logger, decode: decodeItems) {
+        case .loaded(let storedItems):
+            if items.isEmpty {
+                items = storedItems
+            } else {
+                // Keep items queued while the file was unreadable.
+                items = Self.mergedSyncedState(
+                    localItems: items,
+                    localTombstones: tombstones,
+                    remoteItems: storedItems,
+                    remoteTombstones: [:]
+                ).items
+            }
+        case .missing:
+            break
+        case .unreadable:
+            return // Try again on the next access.
         }
+        isLoaded = true
 
         let result = pruneItems(now: Date())
         if result.removedCount > 0 {
@@ -790,6 +839,10 @@ actor ScrobbleBacklog {
 
     private func save(pruneBeforeWrite: Bool = true) {
         saveTombstones()
+        guard isLoaded else {
+            logger.warning("skipping backlog save: the existing file has not been read")
+            return
+        }
         let url = fileURL()
         do {
             if pruneBeforeWrite {

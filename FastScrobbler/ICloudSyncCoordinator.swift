@@ -381,6 +381,23 @@ private struct SyncedBacklogPayload: Codable {
     }
 }
 
+private enum CloudReadResult<Value> {
+    case loaded(Value)
+    case missing
+    /// The cloud copy may exist but its contents are unknown. Callers must not overwrite it.
+    case unavailable
+
+    var value: Value? {
+        guard case .loaded(let value) = self else { return nil }
+        return value
+    }
+
+    var isAvailable: Bool {
+        if case .unavailable = self { return false }
+        return true
+    }
+}
+
 private struct SyncedScrobbleLogPayload: Codable {
     var version: Int = 1
     var entries: [ScrobbleLogStore.Entry]
@@ -443,6 +460,9 @@ final class ICloudSyncCoordinator: NSObject, ObservableObject {
     private var localPushTask: Task<Void, Never>?
     private var cloudPullTask: Task<Void, Never>?
     private var lastWrittenDataByFile: [String: Data] = [:]
+    private var hasFinishedInitialGathering = false
+    /// Files whose cloud state is known, so local changes can be pushed without discarding unseen data.
+    private var filesReadyForPush: Set<String> = []
 
     private var cachedSyncDirectoryURL: URL?
 
@@ -519,11 +539,13 @@ final class ICloudSyncCoordinator: NSObject, ObservableObject {
         lastErrorMessage = nil
         statusMessage = nil
 
-        await writePayload(
-            SyncedSettingsStore.captureLocalPayload(),
-            fileName: FileName.settings,
-            reason: "disable"
-        )
+        if filesReadyForPush.contains(FileName.settings) {
+            await writePayload(
+                SyncedSettingsStore.captureLocalPayload(),
+                fileName: FileName.settings,
+                reason: "disable"
+            )
+        }
 
         stopSyncInfrastructure()
         hasCloudData = cloudDataExists()
@@ -600,6 +622,8 @@ final class ICloudSyncCoordinator: NSObject, ObservableObject {
         }
         observers = []
         hasStarted = false
+        hasFinishedInitialGathering = false
+        filesReadyForPush = []
     }
 
     private func registerLocalObservers() {
@@ -664,7 +688,9 @@ final class ICloudSyncCoordinator: NSObject, ObservableObject {
         observers.append(
             center.addObserver(forName: .NSMetadataQueryDidFinishGathering, object: query, queue: nil) { [weak self] _ in
                 Task { @MainActor [weak self] in
-                    self?.schedulePull()
+                    guard let self, self.hasStarted else { return }
+                    self.hasFinishedInitialGathering = true
+                    self.schedulePull()
                 }
             }
         )
@@ -723,18 +749,26 @@ final class ICloudSyncCoordinator: NSObject, ObservableObject {
         let scrobbleLogEntries = ScrobbleLogStore.shared.syncedEntriesSnapshot()
         let playbackHistoryState = PlaybackHistoryImporter.shared.exportSyncState()
 
-        await writePayload(settings, fileName: FileName.settings, reason: reason)
-        await writePayload(
-            SyncedBacklogPayload(items: backlogItems, tombstones: backlogTombstones),
-            fileName: FileName.backlog,
-            reason: reason
-        )
-        await writePayload(SyncedScrobbleLogPayload(entries: scrobbleLogEntries), fileName: FileName.scrobbleLog, reason: reason)
-        await writePayload(
-            SyncedImporterStatePayload(playbackHistory: playbackHistoryState),
-            fileName: FileName.importerState,
-            reason: reason
-        )
+        if filesReadyForPush.contains(FileName.settings) {
+            await writePayload(settings, fileName: FileName.settings, reason: reason)
+        }
+        if filesReadyForPush.contains(FileName.backlog) {
+            await writePayload(
+                SyncedBacklogPayload(items: backlogItems, tombstones: backlogTombstones),
+                fileName: FileName.backlog,
+                reason: reason
+            )
+        }
+        if filesReadyForPush.contains(FileName.scrobbleLog) {
+            await writePayload(SyncedScrobbleLogPayload(entries: scrobbleLogEntries), fileName: FileName.scrobbleLog, reason: reason)
+        }
+        if filesReadyForPush.contains(FileName.importerState) {
+            await writePayload(
+                SyncedImporterStatePayload(playbackHistory: playbackHistoryState),
+                fileName: FileName.importerState,
+                reason: reason
+            )
+        }
         hasCloudData = cloudDataExists()
     }
 
@@ -747,20 +781,20 @@ final class ICloudSyncCoordinator: NSObject, ObservableObject {
         let localScrobbleLog = ScrobbleLogStore.shared.syncedEntriesSnapshot()
         let localPlaybackHistoryState = PlaybackHistoryImporter.shared.exportSyncState()
 
-        let cloudSettings: SyncedSettingsStore.Payload? = await readPayload(fileName: FileName.settings)
-        let cloudBacklog: SyncedBacklogPayload? = await readPayload(fileName: FileName.backlog)
-        let cloudScrobbleLog: SyncedScrobbleLogPayload? = await readPayload(fileName: FileName.scrobbleLog)
-        let cloudImporterState: SyncedImporterStatePayload? = await readPayload(fileName: FileName.importerState)
+        let cloudSettings: CloudReadResult<SyncedSettingsStore.Payload> = await readPayload(fileName: FileName.settings)
+        let cloudBacklog: CloudReadResult<SyncedBacklogPayload> = await readPayload(fileName: FileName.backlog)
+        let cloudScrobbleLog: CloudReadResult<SyncedScrobbleLogPayload> = await readPayload(fileName: FileName.scrobbleLog)
+        let cloudImporterState: CloudReadResult<SyncedImporterStatePayload> = await readPayload(fileName: FileName.importerState)
 
-        let mergedSettings = SyncedSettingsStore.merged(local: localSettings, remote: cloudSettings)
+        let mergedSettings = SyncedSettingsStore.merged(local: localSettings, remote: cloudSettings.value)
         let mergedBacklog = ScrobbleBacklog.mergedSyncedState(
             localItems: localBacklog,
             localTombstones: localTombstones,
-            remoteItems: cloudBacklog?.items ?? [],
-            remoteTombstones: cloudBacklog?.tombstones ?? [:]
+            remoteItems: cloudBacklog.value?.items ?? [],
+            remoteTombstones: cloudBacklog.value?.tombstones ?? [:]
         )
-        let mergedScrobbleLogEntries = ScrobbleLogStore.mergedSyncedEntries(local: localScrobbleLog, remote: cloudScrobbleLog?.entries ?? [])
-        let mergedPlaybackHistoryState = mergePlaybackHistoryState(local: localPlaybackHistoryState, remote: cloudImporterState?.playbackHistory)
+        let mergedScrobbleLogEntries = ScrobbleLogStore.mergedSyncedEntries(local: localScrobbleLog, remote: cloudScrobbleLog.value?.entries ?? [])
+        let mergedPlaybackHistoryState = mergePlaybackHistoryState(local: localPlaybackHistoryState, remote: cloudImporterState.value?.playbackHistory)
 
         isApplyingCloudState = true
         SyncedSettingsStore.apply(mergedSettings)
@@ -771,19 +805,31 @@ final class ICloudSyncCoordinator: NSObject, ObservableObject {
 
         logger.info("applied merged iCloud state (\(reason, privacy: .public))")
 
-        await writePayload(mergedSettings, fileName: FileName.settings, reason: reason)
-        await writePayload(
-            SyncedBacklogPayload(items: mergedBacklog.items, tombstones: mergedBacklog.tombstones),
-            fileName: FileName.backlog,
-            reason: reason
-        )
-        await writePayload(SyncedScrobbleLogPayload(entries: mergedScrobbleLogEntries), fileName: FileName.scrobbleLog, reason: reason)
-        await writePayload(
-            SyncedImporterStatePayload(playbackHistory: mergedPlaybackHistoryState),
-            fileName: FileName.importerState,
-            reason: reason
-        )
+        // Skip files whose cloud copy could not be read. A later metadata update or sync tries again.
+        if cloudSettings.isAvailable {
+            await writePayload(mergedSettings, fileName: FileName.settings, reason: reason)
+        }
+        if cloudBacklog.isAvailable {
+            await writePayload(
+                SyncedBacklogPayload(items: mergedBacklog.items, tombstones: mergedBacklog.tombstones),
+                fileName: FileName.backlog,
+                reason: reason
+            )
+        }
+        if cloudScrobbleLog.isAvailable {
+            await writePayload(SyncedScrobbleLogPayload(entries: mergedScrobbleLogEntries), fileName: FileName.scrobbleLog, reason: reason)
+        }
+        if cloudImporterState.isAvailable {
+            await writePayload(
+                SyncedImporterStatePayload(playbackHistory: mergedPlaybackHistoryState),
+                fileName: FileName.importerState,
+                reason: reason
+            )
+        }
         hasCloudData = cloudDataExists()
+
+        guard cloudSettings.isAvailable, cloudBacklog.isAvailable,
+              cloudScrobbleLog.isAvailable, cloudImporterState.isAvailable else { return }
 
         let now = Date()
         lastSyncedAt = now
@@ -807,8 +853,18 @@ final class ICloudSyncCoordinator: NSObject, ObservableObject {
         return merged
     }
 
-    private func readPayload<T: Decodable>(fileName: String) async -> T? {
-        guard let directoryURL = syncDirectoryURL() else { return nil }
+    private func readPayload<T: Decodable>(fileName: String) async -> CloudReadResult<T> {
+        let result: CloudReadResult<T> = await readCloudFile(fileName: fileName)
+        if result.isAvailable {
+            filesReadyForPush.insert(fileName)
+        } else {
+            filesReadyForPush.remove(fileName)
+        }
+        return result
+    }
+
+    private func readCloudFile<T: Decodable>(fileName: String) async -> CloudReadResult<T> {
+        guard let directoryURL = syncDirectoryURL() else { return .unavailable }
         let fileURL = directoryURL.appendingPathComponent(fileName)
         let placeholderURL = directoryURL.appendingPathComponent("." + fileName + ".icloud")
 
@@ -819,26 +875,27 @@ final class ICloudSyncCoordinator: NSObject, ObservableObject {
         if isPlaceholder {
             logger.info("iCloud payload \(fileName, privacy: .public) is not downloaded locally; triggering download.")
             try? FileManager.default.startDownloadingUbiquitousItem(at: fileURL)
-            return nil
+            return .unavailable
         }
 
-        let data: Data? = await Task.detached(priority: .utility) { () -> Data? in
-            do {
-                return try coordinatedReadData(from: fileURL)
-            } catch {
-                return nil
-            }
+        let readResult: Result<Data?, Error> = await Task.detached(priority: .utility) {
+            Result { try coordinatedReadData(from: fileURL) }
         }.value
 
-        guard let data else {
-            return nil
-        }
-
-        do {
-            return try JSONDecoder().decode(T.self, from: data)
-        } catch {
-            logger.warning("failed to decode iCloud payload \(fileName, privacy: .public): \(error.localizedDescription, privacy: .public)")
-            return nil
+        switch readResult {
+        case .success(let data?):
+            do {
+                return .loaded(try JSONDecoder().decode(T.self, from: data))
+            } catch {
+                logger.warning("failed to decode iCloud payload \(fileName, privacy: .public): \(error.localizedDescription, privacy: .public)")
+                return .unavailable
+            }
+        case .success(nil):
+            // Until the first metadata query finishes, the file may exist in iCloud without being visible here.
+            return hasFinishedInitialGathering ? .missing : .unavailable
+        case .failure(let error):
+            logger.warning("failed to read iCloud payload \(fileName, privacy: .public): \(error.localizedDescription, privacy: .public)")
+            return .unavailable
         }
     }
 
@@ -966,13 +1023,21 @@ final class ICloudSyncCoordinator: NSObject, ObservableObject {
 private func coordinatedReadData(from url: URL) throws -> Data? {
     var coordinatorError: NSError?
     var fileData: Data?
+    var readError: Error?
     let coordinator = NSFileCoordinator(filePresenter: nil)
     coordinator.coordinate(readingItemAt: url, options: .withoutChanges, error: &coordinatorError) { readURL in
         if FileManager.default.fileExists(atPath: readURL.path) {
-            fileData = try? Data(contentsOf: readURL)
+            do {
+                fileData = try Data(contentsOf: readURL)
+            } catch {
+                readError = error
+            }
         }
     }
     if let error = coordinatorError {
+        throw error
+    }
+    if let error = readError {
         throw error
     }
     return fileData

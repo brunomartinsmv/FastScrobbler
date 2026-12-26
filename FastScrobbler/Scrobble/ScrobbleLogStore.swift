@@ -28,6 +28,7 @@ final class ListeningHistoryReviewStore: ObservableObject {
     @Published private(set) var entries: [Entry] = []
 
     private let logger = Logger(subsystem: "FastScrobbler", category: "ListeningHistoryReviewStore")
+    private var isLoaded = false
 
     private init() {
         load()
@@ -138,21 +139,27 @@ final class ListeningHistoryReviewStore: ObservableObject {
         let legacyURL = legacyFileURL()
         let sharedURL = sharedFileURL()
 
-        func readEntries(from url: URL) -> [Entry] {
-            do {
-                let data = try Data(contentsOf: url)
-                return try JSONDecoder().decode([Entry].self, from: data)
-            } catch {
-                return []
+        // Returns nil if the file exists but could not be read.
+        func readEntries(from url: URL) -> [Entry]? {
+            switch StoredFile.read(url, logger: logger, decode: { try JSONDecoder().decode([Entry].self, from: $0) }) {
+            case .loaded(let entries): return entries
+            case .missing: return []
+            case .unreadable: return nil
             }
         }
 
+        // Entries added while the files were unreadable, not yet on disk.
+        let unsavedEntries = isLoaded ? [] : entries
+
         if let sharedURL {
-            let sharedEntries = readEntries(from: sharedURL)
-            let legacyEntries = readEntries(from: legacyURL)
+            guard let sharedEntries = readEntries(from: sharedURL),
+                  let legacyEntries = readEntries(from: legacyURL) else {
+                isLoaded = false
+                return
+            }
             var map = Dictionary(uniqueKeysWithValues: sharedEntries.map { (mergeIdentity(for: $0), $0) })
 
-            for entry in legacyEntries {
+            for entry in legacyEntries + unsavedEntries {
                 let identity = mergeIdentity(for: entry)
                 if let existing = map[identity] {
                     let entryTs = entry.queuedAt.timeIntervalSinceReferenceDate
@@ -175,11 +182,23 @@ final class ListeningHistoryReviewStore: ObservableObject {
                 }
             }
         } else {
-            entries = normalizedEntries(readEntries(from: legacyURL))
+            guard let legacyEntries = readEntries(from: legacyURL) else {
+                isLoaded = false
+                return
+            }
+            entries = normalizedEntries(legacyEntries + unsavedEntries)
         }
+        isLoaded = true
     }
 
     private func save() {
+        if !isLoaded {
+            load()
+        }
+        guard isLoaded else {
+            logger.warning("skipping review queue save: the existing file has not been read")
+            return
+        }
         entries = normalizedEntries(entries)
         do {
             try persist(entries, preferredURL: sharedFileURL(), fallbackURL: legacyFileURL())
@@ -468,6 +487,7 @@ final class ScrobbleLogStore: ObservableObject {
     @Published private(set) var entries: [Entry] = []
 
     private let logger = Logger(subsystem: "FastScrobbler", category: "ScrobbleLogStore")
+    private var isLoaded = false
 
     private init() {
         load()
@@ -518,6 +538,7 @@ final class ScrobbleLogStore: ObservableObject {
     }
 
     func clear() {
+        isLoaded = true // An explicit clear may replace a file that could not be read.
         entries = []
         save()
     }
@@ -677,24 +698,30 @@ final class ScrobbleLogStore: ObservableObject {
         let legacyURL = legacyFileURL()
         let sharedURL = sharedFileURL()
 
-        func readEntries(from url: URL) -> [Entry] {
-            do {
-                let data = try Data(contentsOf: url)
-                return try decodeEntries(from: data)
-            } catch {
-                return []
+        // Returns nil if the file exists but could not be read.
+        func readEntries(from url: URL) -> [Entry]? {
+            switch StoredFile.read(url, logger: logger, decode: { try decodeEntries(from: $0) }) {
+            case .loaded(let entries): return entries
+            case .missing: return []
+            case .unreadable: return nil
             }
         }
 
+        // Entries added while the files were unreadable, not yet on disk.
+        let unsavedEntries = isLoaded ? [] : entries
+
         if let sharedURL {
-            let sharedEntries = readEntries(from: sharedURL)
-            let legacyEntries = readEntries(from: legacyURL)
+            guard let sharedEntries = readEntries(from: sharedURL),
+                  let legacyEntries = readEntries(from: legacyURL) else {
+                isLoaded = false
+                return
+            }
 
             var map: [String: Entry] = [:]
             for e in sharedEntries {
                 map[mergeIdentity(for: e)] = e
             }
-            for e in legacyEntries {
+            for e in legacyEntries + unsavedEntries {
                 let key = mergeIdentity(for: e)
                 let eTs = e.scrobbledAt.timeIntervalSinceReferenceDate
                 guard !eTs.isNaN, !eTs.isInfinite else { continue }
@@ -719,11 +746,23 @@ final class ScrobbleLogStore: ObservableObject {
                 }
             }
         } else {
-            entries = normalizedEntries(readEntries(from: legacyURL), now: Date())
+            guard let legacyEntries = readEntries(from: legacyURL) else {
+                isLoaded = false
+                return
+            }
+            entries = normalizedEntries(legacyEntries + unsavedEntries, now: Date())
         }
+        isLoaded = true
     }
 
     private func save() {
+        if !isLoaded {
+            load()
+        }
+        guard isLoaded else {
+            logger.warning("skipping scrobble log save: the existing file has not been read")
+            return
+        }
         normalizeEntries(now: Date())
         do {
             try persist(entries, preferredURL: sharedFileURL(), fallbackURL: legacyFileURL())
